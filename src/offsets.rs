@@ -31,6 +31,9 @@ pub struct LyricsOffsets {
     dir: Option<PathBuf>,
     /// Oldest set first, so the cap drops the song set longest ago.
     songs: Mutex<Vec<(String, f64)>>,
+    /// Held from a change to the end of its save, so the last file written holds the last
+    /// change. Not `songs` itself: `get` must not wait for the disk.
+    saving: Mutex<()>,
 }
 
 impl LyricsOffsets {
@@ -39,6 +42,7 @@ impl LyricsOffsets {
         LyricsOffsets {
             dir: None,
             songs: Mutex::new(Vec::new()),
+            saving: Mutex::new(()),
         }
     }
 
@@ -48,6 +52,7 @@ impl LyricsOffsets {
         LyricsOffsets {
             dir: Some(dir.to_owned()),
             songs: Mutex::new(load(&dir.join(FILE_NAME)).unwrap_or_default()),
+            saving: Mutex::new(()),
         }
     }
 
@@ -64,6 +69,7 @@ impl LyricsOffsets {
     /// be written; the error says so.
     pub fn set(&self, video_id: &str, seconds: f64) -> io::Result<f64> {
         let kept = clean(seconds);
+        let _one_at_a_time = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = {
             let mut songs = self.lock();
             songs.retain(|(id, _)| id != video_id);
@@ -146,7 +152,9 @@ fn save(dir: &Path, songs: &[(String, f64)]) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let doc = serde_json::json!({ "version": VERSION, "songs": songs });
     let bytes = serde_json::to_vec(&doc).map_err(io::Error::other)?;
-    let temp = dir.join(format!("{FILE_NAME}.tmp"));
+    // A name per process, so two engines on one folder never write each other's temp file;
+    // within one, `saving` takes turns.
+    let temp = dir.join(format!("{FILE_NAME}.{}.tmp", std::process::id()));
     // One a crash left behind is removed, not reused, so its mode and owner can't carry over.
     match std::fs::remove_file(&temp) {
         Ok(()) => {}
@@ -298,5 +306,26 @@ mod tests {
         let o = LyricsOffsets::open(&gone);
         assert!(o.set("dQw4w9WgXcQ", 1.0).is_err());
         assert_eq!(o.get("dQw4w9WgXcQ"), 1.0);
+    }
+
+    /// The control socket's clients each save on a thread of their own.
+    #[test]
+    fn saves_at_the_same_moment_all_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let o = LyricsOffsets::open(dir.path());
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let o = &o;
+                s.spawn(move || {
+                    for i in 0..20 {
+                        o.set(&id(t * 20 + i), 1.0).unwrap();
+                    }
+                });
+            }
+        });
+        let again = LyricsOffsets::open(dir.path());
+        assert!((0..160).all(|n| again.get(&id(n)) == 1.0));
+        let files = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(files, 1, "no temp file stays behind");
     }
 }
