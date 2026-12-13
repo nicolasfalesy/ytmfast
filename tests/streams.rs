@@ -1009,7 +1009,9 @@ async fn stale_failure_is_retried() {
     let players = r.cache.path().join("players");
     std::fs::create_dir_all(&players).unwrap();
     let marker = players.join(format!("{PLAYER}.failed"));
-    std::fs::write(&marker, "").unwrap();
+    // These scripts' own mark, so only its age can make it stale.
+    let scripts = include_str!("../assets/ejs/VERSION");
+    std::fs::write(&marker, scripts).unwrap();
     std::fs::File::options()
         .write(true)
         .open(&marker)
@@ -1022,7 +1024,6 @@ async fn stale_failure_is_retried() {
     assert!(!marker.exists(), "a success clears the mark");
 
     // A fresh mark is honoured.
-    let scripts = include_str!("../assets/ejs/VERSION");
     std::fs::write(&marker, scripts).unwrap();
     let restarted = r.restart();
     assert!(restarted.resolve_fresh(VIDEO).await.is_err());
