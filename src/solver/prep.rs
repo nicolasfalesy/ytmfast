@@ -1,6 +1,5 @@
-//! The cold solve's preprocessing, in Rust: what yt-dlp-ejs 0.8.0's `core.min.js` (with the
-//! 40b7a7d4 fix, see `prototype_helpers`) does to a new player version before its first
-//! solve (its function `u`), done with oxc's parser and a few text splices instead of
+//! The cold solve's preprocessing, in Rust: what yt-dlp-ejs 0.9.0's `core.min.js` does to a
+//! new player version before its first solve (its `preprocessPlayer`), done with oxc's parser and a few text splices instead of
 //! meriyah + astring running inside QuickJS.
 //!
 //! Why: in QuickJS that step parses the 3 MB player into a syntax tree and prints all of it
@@ -9,7 +8,7 @@
 //! minutes that evening. oxc parses the same player natively, and splicing the original text
 //! (instead of printing a new one) skips the printing step.
 //!
-//! What `u` does, and so what this does:
+//! What it does, and so what this does:
 //! 1. Find the function the player's code lives in: the only statement is
 //!    `(function(){...}).call(...)`, or the second of two is `(function(g){...})(...)`. In the
 //!    second form the function's first statement is dropped (`var window=this;`), so the
@@ -19,7 +18,9 @@
 //! 3. Find every function there whose own body calls `X.y("alr", "yes")`: the player's URL
 //!    builder, which applies the `n` and `sig` transforms. Each becomes a candidate solver, and
 //!    `_result.n` / `_result.sig` are set to code that tries every candidate and insists they
-//!    agree (the template texts below are `core`'s own).
+//!    agree (the template texts below are `core`'s own). `core` also finds a builder whose
+//!    strings sit in a table (`t[4]` for `"alr"`); this does not, and a player with no
+//!    builder it knows is one it doesn't recognise.
 //! 4. Put `core`'s stand-ins for `window`, `document` and friends in front of everything.
 //!
 //! The answer is checked against `jsc`'s on real players (`prep_matches_jsc`). Anything this
@@ -34,7 +35,7 @@ use oxc_ast::ast::{
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::{GetSpan, SourceType, Span};
 
-/// `core`'s stand-ins for the browser globals the player touches (its `l`), verbatim.
+/// `core`'s stand-ins for the browser globals the player touches (its `setupNodes`), verbatim.
 const PRELUDE: &str = r#"
 if (typeof globalThis.XMLHttpRequest === "undefined") {
     globalThis.XMLHttpRequest = { prototype: {} };
@@ -68,9 +69,10 @@ if (typeof globalThis.self === "undefined") {
 if (typeof globalThis.window === "undefined") {
     globalThis.window = globalThis;
 }
+globalThis.window.location = globalThis.location;
 "#;
 
-/// `core`'s wrapper around one URL builder (its `a`): builds a URL with the challenges, runs
+/// `core`'s wrapper around one URL builder (its `createSolver`): builds a URL with the challenges, runs
 /// the builder's transform, reads the answers back. `{NAME}` is the builder's name.
 const BUILDER_CALL: &str = r#"({sig, n}) => {
   const url = ({NAME})("https://youtube.com/watch?v=yt-dlp-wins", "s", sig ? encodeURIComponent(sig) : undefined);
@@ -90,7 +92,7 @@ const BUILDER_CALL: &str = r#"({sig, n}) => {
   };
 }"#;
 
-/// `core`'s "try every candidate, they must agree" function (its `f`). `{LIST}` is the
+/// `core`'s "try every candidate, they must agree" function (its `multiTry`). `{LIST}` is the
 /// candidates.
 const ALL_AGREE: &str = r#"(_input) => {
   const _results = new Set();
@@ -194,6 +196,9 @@ pub fn preprocess(player: &str) -> Option<String> {
         if let Some(name) = url_builder(statement) {
             builders.push(name.source_text(player));
         }
+    }
+    if builders.is_empty() {
+        return None;
     }
 
     let candidates = |kind: &str| -> String {
@@ -320,7 +325,7 @@ fn sets_prototype(statement: &Statement<'_>) -> bool {
     }
 }
 
-/// Step 2's keep list (`core`'s `findPrototypeHelpers`, from yt-dlp-ejs 40b7a7d4): the names
+/// Step 2's keep list (`core`'s `findPrototypeHelpers`): the names
 /// assigned a function whose own body sets some `X.prototype`, such as the player's
 /// inheritance helper `g.z = function (a, b) { a.prototype = Object.create(b.prototype); ...
 /// }`. Its top-level calls (`g.z(Sub, Base)`) must stay: player b485e332 and others run `new
@@ -364,7 +369,7 @@ fn kept_expression(e: &Expression<'_>, helpers: &[Shape<'_>]) -> bool {
     }
 }
 
-/// Step 3 for one statement (`core`'s `p`): the span of the name of the first function it
+/// Step 3 for one statement (`core`'s `extract`): the span of the name of the first function it
 /// defines whose own body calls `X.y("alr", "yes")`.
 fn url_builder(statement: &Statement<'_>) -> Option<Span> {
     let defs: Vec<(Span, &[Statement])> = match statement {
@@ -396,7 +401,7 @@ fn url_builder(statement: &Statement<'_>) -> Option<Span> {
             vec![(f.id.as_ref()?.span, &f.body.as_deref()?.statements)]
         }
         // `var a = function () {...}, b = ...`: once one declarator is a (not async) function
-        // expression, `core` looks inside every declarator with a block body.
+        // expression, `core` looks inside every plainly named one with a block body (not async).
         Statement::VariableDeclaration(v) => {
             let any_function = v
                 .declarations
@@ -408,9 +413,14 @@ fn url_builder(statement: &Statement<'_>) -> Option<Span> {
             v.declarations
                 .iter()
                 .filter_map(|d| {
+                    if !d.id.is_binding_identifier() {
+                        return None;
+                    }
                     let statements: &[Statement] = match d.init.as_ref()? {
-                        Expression::FunctionExpression(f) => &f.body.as_deref()?.statements,
-                        Expression::ArrowFunctionExpression(a) => match &a.body {
+                        Expression::FunctionExpression(f) if !f.r#async => {
+                            &f.body.as_deref()?.statements
+                        }
+                        Expression::ArrowFunctionExpression(a) if !a.r#async => match &a.body {
                             ArrowFunctionBody::FunctionBody(b) => &b.statements,
                             _ => return None,
                         },
@@ -614,7 +624,9 @@ mod tests {
     fn builder_detection_follows_core() {
         let found = |src: &str| -> Vec<String> {
             let player = format!("var p = {{}};\n(function (g) {{ var w = this; {src} }})(p);");
-            let pre = preprocess(&player).unwrap();
+            let Some(pre) = preprocess(&player) else {
+                return Vec::new(); // no builder: left to `jsc`
+            };
             let mut names = Vec::new();
             for line in pre.lines() {
                 if let Some(rest) = line.trim().strip_prefix("const url = (")
@@ -641,6 +653,12 @@ mod tests {
         );
         // Not builders: async, nested deeper, optional call, other strings, `+=`.
         assert!(found(&format!("g.h = async function () {{ {alr} }};")).is_empty());
+        assert!(
+            found(&format!(
+                "var m = async () => {{ {alr} }}, [o] = function () {{ {alr} }};"
+            ))
+            .is_empty()
+        );
         assert!(found(&format!("g.i = function () {{ if (1) {{ {alr} }} }};")).is_empty());
         assert!(found(r#"g.j = function () { u.set?.("alr", "yes"); };"#).is_empty());
         assert!(found(r#"g.k = function () { u.set("alr", "no"); };"#).is_empty());

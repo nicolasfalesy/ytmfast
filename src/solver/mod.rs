@@ -3,12 +3,12 @@
 //! A stream link carries up to two challenges that only YouTube's player script can answer:
 //! the `n` parameter (unsolved, the download is throttled to a crawl) and, for some formats,
 //! the signature in a `signatureCipher` (unsolved, the link is refused). yt-dlp answers them by
-//! running its `ejs` scripts (`assets/ejs`, yt-dlp-ejs 0.8.0 plus one fix, public domain) on the player
+//! running its `ejs` scripts (`assets/ejs`, yt-dlp-ejs 0.9.0, public domain) on the player
 //! script in a JS runtime; this module does the same in QuickJS (`rquickjs`, which bundles
 //! quickjs-ng), inside the engine instead of a separate process.
 //!
 //! How the scripts are driven follows yt-dlp's `jsc/_builtin/ejs.py`: run `lib`, then
-//! `Object.assign(globalThis, lib)`, then `core`, then call `jsc(data)`, where `data` is
+//! what they need from the runtime (`SHIM_JS`), then `core`, then call `jsc.default(data)`, where `data` is
 //! `{type: "player", player, requests, output_preprocessed: true}` the first time a player
 //! version is seen and `{type: "preprocessed", preprocessed_player, requests}` after that.
 //! The preprocessed player (the player cut down to the two solver functions) is cached in
@@ -52,18 +52,28 @@ use tokio::sync::oneshot;
 
 use crate::error::Error;
 
-/// yt-dlp-ejs 0.8.0. `lib` is unmodified (its SHA3-512 hash matches yt-dlp 2026.08.19's
-/// `vendor` list). `core` is 0.8.0 rebuilt (`deno install --frozen && deno task bundle`) with
-/// ejs commit 40b7a7d4 on top, which keeps the player's inheritance calls (see
-/// `prep::prototype_helpers`); no release had it yet on 2026-11-27. The same build of plain
-/// 0.8.0 matched the old file byte for byte. Take the next release whole when it comes; ejs
-/// master already exports `lib = { meriyah, astring }`, so the driver below will change with it.
+/// yt-dlp-ejs 0.9.0, unmodified: the same bytes as in PyPI's wheel (sha256 26645e3c...) and
+/// in yt-dlp 2026.12.06, whose `vendor` list has their SHA3-512 hashes. Take the next release
+/// whole too, and check `SHIM_JS`, `GLUE_JS` and `prep` against it.
 /// Bundled so the solver needs nothing at run time and can't be swapped on disk.
 const LIB_JS: &str = include_str!("../../assets/ejs/lib.min.js");
 const CORE_JS: &str = include_str!("../../assets/ejs/core.min.js");
 
+/// What `core` finds in a bigger runtime, given the way yt-dlp's `ejs.py` gives it: `require`
+/// for the two libraries, and `structuredClone` for plain syntax tree nodes (QuickJS has
+/// none). `core` calls `require` only while it loads, so it is taken away again after that
+/// (`Js::new`): a player never sees one.
+const SHIM_JS: &str = r#"
+globalThis.require = name => {
+    const found = lib.lib[name];
+    if (!found) throw `Missing library: ${name}`;
+    return found;
+};
+globalThis.structuredClone ??= x => JSON.parse(JSON.stringify(x));
+"#;
+
 /// Keeps one preprocessed player run, for the warm calls (see the module docs). `load` and the
-/// answer shape mirror `core.min.js` 0.8.0's own `preprocessed` branch: run the player with a
+/// answer shape mirror `core.min.js` 0.9.0's own `preprocessed` branch: run the player with a
 /// `_result` object, then answer each request with `_result[type]`, errors as `{type:
 /// "error"}`. Recheck both when the `ejs` scripts are updated; `quickjs_matches_deno`
 /// compares these answers with yt-dlp's.
@@ -590,10 +600,13 @@ impl Js {
         };
         js.guarded(CALL_DEADLINE, |ctx| {
             ctx.eval::<(), _>(lib).catch(&ctx).map_err(|e| caught(&e))?;
-            ctx.eval::<(), _>("Object.assign(globalThis, lib);")
+            ctx.eval::<(), _>(SHIM_JS)
                 .catch(&ctx)
                 .map_err(|e| caught(&e))?;
             ctx.eval::<(), _>(core)
+                .catch(&ctx)
+                .map_err(|e| caught(&e))?;
+            ctx.eval::<(), _>("delete globalThis.require;")
                 .catch(&ctx)
                 .map_err(|e| caught(&e))?;
             ctx.eval::<(), _>(GLUE_JS)
@@ -670,8 +683,9 @@ impl Js {
                     }
                 }
                 data.set("requests", requests_value(&ctx, requests)?)?;
-                let jsc: Function = ctx.globals().get("jsc")?;
-                let out: Object = jsc.call((data,))?;
+                let jsc: Object = ctx.globals().get("jsc")?;
+                let solve: Function = jsc.get("default")?;
+                let out: Object = solve.call((data,))?;
                 read_output(&out, requests)
             };
             run().catch(&ctx).map_err(|e| caught(&e))?
@@ -864,9 +878,10 @@ mod tests {
 
     /// A stand-in `jsc` that answers each challenge with what it was called with, so the test
     /// can check the request shape the real `core.min.js` gets.
-    const ECHO_LIB: &str = "var lib = { marker: 'lib-loaded' };";
+    const ECHO_LIB: &str = "var lib = { lib: { marker: 'lib-loaded' } };";
     const ECHO_CORE: &str = r#"
-        var jsc = function (d) {
+        const marker = require("marker");
+        var jsc = { default: function (d) {
             const code = d.type === "player" ? d.player : d.preprocessed_player;
             const out = {
                 type: "result",
@@ -883,7 +898,7 @@ mod tests {
                  _result.n = c => ["kept", "n", c, "${d.player}", runs].join("|");
                  _result.sig = c => ["kept", "sig", c, "${d.player}", runs].join("|");`;
             return out;
-        };
+        } };
     "#;
 
     #[tokio::test]
@@ -1065,10 +1080,10 @@ mod tests {
     #[tokio::test]
     async fn jsc_errors_become_errors() {
         let tmp = tempfile::tempdir().unwrap();
-        let core = r#"var jsc = function (d) {
+        let core = r#"var jsc = { default: function (d) {
             if (d.requests[0].challenges[0] === "top") return { type: "error", error: "whole call failed" };
             return { type: "result", responses: [{ type: "error", error: "Failed to extract n function" }] };
-        };"#;
+        } };"#;
         let s = Solver::with_scripts(tmp.path().to_path_buf(), ECHO_LIB, core);
         let e = s
             .solve("0000000a", Some("x"), ChallengeKind::N, &["top".into()])
@@ -1114,13 +1129,48 @@ mod tests {
         assert!(!s.has_player("0000000a"));
     }
 
+    /// The player shape ejs 0.9.0 learned: its strings sit in one table, so no function says
+    /// `"alr", "yes"` and the `prep` finds no URL builder. The bundled scripts must answer it
+    /// in QuickJS (0.8.0 threw "no solutions"), and that answer is cached for the warm calls.
+    #[tokio::test]
+    async fn a_player_with_a_string_table_is_solved_by_the_scripts() {
+        let player = r#"var _yt_player = {};
+(function (g) {
+    var window = this;
+    var T = "q}w}set}alr}yes}n}s}get}clone".split("}");
+    function X(u) { this.m = {}; }
+    X.prototype.set = function (k, v) { this.m[k] = v; };
+    X.prototype.get = function (k) { return this.m[k]; };
+    X.prototype.go = function () { if (this.m.n) this.m.n = this.m.n.split("").reverse().join(""); };
+    function U(a, b, c) {
+        a = new X(a, !0);
+        a[T[2]](T[3], T[4]);
+        c && a.set(b, decodeURIComponent(c).slice(1));
+        return a;
+    }
+})(_yt_player);"#;
+        let (_tmp, s) = solver();
+        let requests = vec![
+            (ChallengeKind::N, vec!["abc".to_string()]),
+            (ChallengeKind::Sig, vec!["x/y=".to_string()]),
+        ];
+        for code in [Some(player.to_string()), None] {
+            let got = s
+                .solve_batch("0000000a", code, requests.clone())
+                .await
+                .unwrap();
+            assert_eq!(got[0]["abc"], "cba");
+            assert_eq!(got[1]["x/y="], "/y=");
+        }
+    }
+
     /// The real scripts on a real player give the same answers in QuickJS as in deno (the
     /// runtime yt-dlp prefers). The cold solve here goes through the Rust `prep`, so this is
     /// also the check that `prep` matches `jsc` (on 2026-10-13 it did on six players:
     /// 21090930, 22cb88bc, 5203c085, 7daa59ad, f2999a12 and the web app's ES6 22cb88bc;
     /// a "trying yt-dlp's" line in the output means it fell back and proved nothing). Needs `deno` and either `YTMFAST_TEST_PLAYER_JS` (a saved
     /// `base.js`, named `<player id>.base.js`) or the network for an unauthenticated download
-    /// of the current player. Prints the cold and warm solve times.
+    /// of the current player. Prints the cold and warm solve times, and the scripts' own.
     /// Run: `cargo test --release --lib quickjs_matches_deno -- --ignored --nocapture`
     #[tokio::test]
     #[ignore = "needs deno and a real player script"]
@@ -1187,6 +1237,24 @@ mod tests {
              first call after restart (warm disk cache) {restart_ms} ms"
         );
 
+        // The scripts alone, without the prep: what a player the prep doesn't know costs.
+        let (player, asked) = (code.clone(), requests.clone());
+        let (by_scripts, scripts_ms) = std::thread::Builder::new()
+            .stack_size(THREAD_STACK)
+            .spawn(move || {
+                let js = Js::new(LIB_JS, CORE_JS).unwrap();
+                js.rt.set_memory_limit(COLD_MEMORY_LIMIT);
+                let start = Instant::now();
+                let out = js.call_jsc(Input::Player(&player), &asked, COLD_DEADLINE);
+                let took = start.elapsed().as_millis();
+                (out.unwrap().answers, took)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(by_scripts, cold);
+        eprintln!("player {id}: the scripts alone {scripts_ms} ms");
+
         // The same call in deno, the way yt-dlp makes it.
         let data = serde_json::json!({
             "type": "player",
@@ -1198,7 +1266,7 @@ mod tests {
             "output_preprocessed": false,
         });
         let script = format!(
-            "{LIB_JS}\nObject.assign(globalThis, lib);\n{CORE_JS}\nconsole.log(JSON.stringify(jsc({data})));\n"
+            "{LIB_JS}\n{SHIM_JS}\n{CORE_JS}\nconsole.log(JSON.stringify(jsc.default({data})));\n"
         );
         let mut child = std::process::Command::new("deno")
             .args([
