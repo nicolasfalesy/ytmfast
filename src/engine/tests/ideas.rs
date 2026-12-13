@@ -573,8 +573,13 @@ async fn seeking_back_during_the_end_of_song_fade_brings_the_sound_back() {
     let fading = |s: &Status| s.sleep.is_some_and(|v| v.fading);
     until_state(&mut r, fading).await;
     r.send(EngineCmd::Seek(0.1)).await;
-    // The clients hear that it stopped fading.
-    until_state(&mut r, |s| !fading(s)).await;
+    // The clients hear that it stopped fading, at the second the seek went to: the audio
+    // thread, which takes the seek a moment later, still says the old one.
+    let seen = until_state(&mut r, |s| !fading(s)).await;
+    let Some(EngineEvent::State(s)) = seen.last() else {
+        unreachable!("until_state ends on a State")
+    };
+    assert_eq!(s.position, 0.1);
     eventually("the sound is back", || r.stats.volume() == 1.0).await;
     // The song is 2 s: over a second to go before the new fade, at the full volume.
     let t = std::time::Instant::now();
