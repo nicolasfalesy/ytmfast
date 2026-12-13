@@ -112,7 +112,7 @@ pub fn valid_player_id(id: &str) -> bool {
 }
 
 /// The signature timestamp in a player script: yt-dlp's
-/// `(?:signatureTimestamp|sts)\s*:\s*([0-9]{5})`.
+/// `(?:signatureTimestamp|sts)\s*:\s*([0-9]{5,8})`.
 pub fn sts(code: &str) -> Option<u32> {
     for key in ["signatureTimestamp", "sts"] {
         let mut rest = code;
@@ -123,10 +123,10 @@ pub fn sts(code: &str) -> Option<u32> {
                 continue;
             };
             let value = value.trim_start_matches(is_regex_space);
-            let digits = value.as_bytes().iter().take(5);
-            if digits.len() == 5 && digits.clone().all(u8::is_ascii_digit) {
-                // The regex has no boundary after the 5 digits, so neither does this.
-                return value[..5].parse().ok();
+            let digits = value.bytes().take(8).take_while(u8::is_ascii_digit).count();
+            if digits >= 5 {
+                // The regex has no boundary after the digits, so neither does this.
+                return value[..digits].parse().ok();
             }
         }
     }
@@ -313,6 +313,10 @@ mod tests {
         assert_eq!(sts("x={sts : 19876}"), Some(19876));
         assert_eq!(sts("sts:1234,signatureTimestamp:20001"), Some(20001));
         assert_eq!(sts("sts:1234"), None);
+        // yt-dlp 2026.12.06 reads 5 to 8 digits: some players carry longer ones.
+        assert_eq!(sts("signatureTimestamp:20801234,b"), Some(20_801_234));
+        assert_eq!(sts("sts:208012"), Some(208_012));
+        assert_eq!(sts("sts:2080123456"), Some(20_801_234));
         assert_eq!(sts("nothing here"), None);
     }
 
