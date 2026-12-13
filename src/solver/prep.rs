@@ -27,6 +27,10 @@
 //! doesn't recognise gives `None`, and the solver falls back to `jsc`, which stays the
 //! reference: when the `ejs` scripts are updated, this needs the same update.
 
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Command, ExitCode, Output, Stdio};
+
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     Argument, ArrowFunctionBody, AssignmentOperator, AssignmentTarget, Expression, FunctionBody,
@@ -113,39 +117,90 @@ const ALL_AGREE: &str = r#"(_input) => {
   return _results.values().next().value;
 }"#;
 
-/// How many brackets (`(`, `[`, `{`) may be open at once. Real players stay far below this
-/// (their deepest nesting is in the low hundreds); the parser's stack is good for much more.
-const MAX_NESTING: usize = 1000;
+/// The hidden command that runs `preprocess` in a process of its own (`main.rs`): the player
+/// on stdin, the answer on stdout.
+pub const CHILD_COMMAND: &str = "prep-player";
+/// The child's exit code for "not a player this knows".
+const UNKNOWN_PLAYER: u8 = 3;
 
-/// True when more than `limit` brackets are ever open at once. Counts every bracket byte,
-/// string and regex contents included: that can only over-count, and an over-count only
-/// sends the script to the QuickJS path, which gives the same answers.
-fn nests_deeper_than(src: &str, limit: usize) -> bool {
-    let mut depth = 0usize;
-    for b in src.bytes() {
-        match b {
-            b'(' | b'[' | b'{' => {
-                depth += 1;
-                if depth > limit {
-                    return true;
-                }
-            }
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
+/// `preprocess` in a child: `program` is this same binary.
+///
+/// Why a process: oxc recurses once per nesting level on the native stack, with or without
+/// brackets (`!!!!1`, `a=a=a=1`, `if(1)if(1)`), and has no limit to set. Overflowing that
+/// stack ends the whole process and cannot be caught, so a list of forms to refuse is only as
+/// good as the list. In a child it ends the child, whatever the script, and the player goes to
+/// the QuickJS path, which checks its own stack.
+pub fn preprocess_in_child(program: &Path, player: &str) -> Option<String> {
+    if player.len() > super::player_js::MAX_PLAYER_SCRIPT {
+        return None;
+    }
+    let run = || -> std::io::Result<Output> {
+        let mut child = Command::new(program)
+            .arg(CHILD_COMMAND)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        // The child reads everything before it writes anything, so this can't block on a full
+        // pipe. The end of this statement closes its stdin.
+        let sent = child
+            .stdin
+            .take()
+            .expect("piped above")
+            .write_all(player.as_bytes());
+        // Waited for even when the write failed: no zombie, and its exit says more.
+        let output = child.wait_with_output()?;
+        if output.status.success() {
+            sent?;
+        }
+        Ok(output)
+    };
+    match run() {
+        Ok(o) if o.status.success() => String::from_utf8(o.stdout).ok(),
+        Ok(o) if o.status.code() == Some(UNKNOWN_PLAYER.into()) => None,
+        Ok(o) => {
+            eprintln!("ytmfast: the player prep ended early ({})", o.status);
+            None
+        }
+        Err(e) => {
+            eprintln!("ytmfast: could not run the player prep: {e}");
+            None
         }
     }
-    false
+}
+
+/// The child's side of `preprocess_in_child`.
+pub fn child_main() -> ExitCode {
+    // An overflow here is expected of a hostile script, and the parent reports it: no core dump
+    // (it would hold the whole script, and raise the desktop's crash notice).
+    // SAFETY: sets one flag of this process; no pointers.
+    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) };
+    let mut player = String::new();
+    if let Err(e) = std::io::stdin().read_to_string(&mut player) {
+        eprintln!("ytmfast: the player prep could not read the player: {e}");
+        return ExitCode::FAILURE;
+    }
+    // A stack of a known size, whatever `ulimit -s` says.
+    let answer = std::thread::Builder::new()
+        .stack_size(super::THREAD_STACK)
+        .spawn(move || preprocess(&player))
+        .map(|t| t.join());
+    match answer {
+        Ok(Ok(Some(pre))) => match std::io::stdout().write_all(pre.as_bytes()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        },
+        Ok(Ok(None)) => ExitCode::from(UNKNOWN_PLAYER),
+        // No thread, or a panic (which has printed its own message).
+        _ => ExitCode::FAILURE,
+    }
 }
 
 /// The preprocessed player, as `jsc` would make it (same behaviour, not the same text), or
-/// `None` when the player doesn't have the shape `core` expects.
+/// `None` when the player doesn't have the shape `core` expects. A script nested too deep for
+/// the stack ends the process: the daemon calls `preprocess_in_child`.
 pub fn preprocess(player: &str) -> Option<String> {
-    // Before the parser: oxc recurses once per nesting level on this thread's stack (a
-    // script nested deeper than the stack is a stack overflow, which ends the whole daemon
-    // and not just this call), and its tree grows with the script's size, outside every
-    // QuickJS limit. Both are left to the QuickJS path, which has its own limits.
-    if player.len() > super::player_js::MAX_PLAYER_SCRIPT || nests_deeper_than(player, MAX_NESTING)
-    {
+    // Before the parser: its tree grows with the script's size, outside every QuickJS limit.
+    if player.len() > super::player_js::MAX_PLAYER_SCRIPT {
         return None;
     }
     let allocator = Allocator::default();
@@ -270,8 +325,8 @@ enum Shape<'a> {
 }
 
 /// How deep a name's shape may go. Real helper names are two or three levels (`g.z`); the
-/// cap keeps a hostile `a.b.b.b...` chain (one recursion per dot, and `nests_deeper_than`
-/// counts only brackets) from overflowing this thread's stack and ending the daemon.
+/// cap keeps a hostile `a.b.b.b...` chain (one recursion per dot) from overflowing this
+/// thread's stack.
 const MAX_SHAPE_DEPTH: usize = 64;
 
 /// The shape of an expression, or `None` for anything that isn't an identifier or a member
@@ -673,63 +728,6 @@ mod tests {
         assert!(preprocess("f();").is_none());
     }
 
-    /// `[[[[ ... ]]]]` nested `depth` deep, inside the usual wrapper shape so the parser
-    /// reaches the deep part.
-    fn nested(depth: usize) -> String {
-        let mut s = String::from("var p = {};\n(function (g) {\n var w = this; g.x = ");
-        s.push_str(&"[".repeat(depth));
-        s.push_str(&"]".repeat(depth));
-        s.push_str(";\n})(p);\n");
-        s
-    }
-
-    /// Child side of `a_deeply_nested_player_is_left_to_the_js_path`: the prep on a thread
-    /// with the solver thread's stack. Does nothing unless the parent asks.
-    #[test]
-    fn child_prep_deep_nesting() {
-        if std::env::var_os("YTMFAST_PREP_CHILD").is_none() {
-            return;
-        }
-        let src = nested(2_000_000);
-        assert!(src.len() < crate::net::MAX_ANSWER);
-        let t = std::thread::Builder::new()
-            .stack_size(super::super::THREAD_STACK)
-            .spawn(move || preprocess(&src).is_none())
-            .unwrap();
-        assert!(
-            t.join().unwrap(),
-            "a script this deep must be left to the JS path"
-        );
-    }
-
-    /// A script nested deeper than the thread's stack would overflow the native stack: a
-    /// SIGSEGV, not a panic, so it would end the whole daemon (and a cached copy would end it
-    /// again at every restart). Run in a child process, from a copy named `omarchy-crash-*` so
-    /// the crash watcher stays quiet.
-    #[test]
-    fn a_deeply_nested_player_is_left_to_the_js_path() {
-        use std::os::unix::process::ExitStatusExt;
-        if std::env::var_os("YTMFAST_PREP_CHILD").is_some() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let copy = dir.path().join("omarchy-crash-ytmfast");
-        std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
-        let status = std::process::Command::new(&copy)
-            .args([
-                "--exact",
-                "solver::prep::tests::child_prep_deep_nesting",
-                "--nocapture",
-            ])
-            .env("YTMFAST_PREP_CHILD", "1")
-            .status()
-            .unwrap();
-        assert!(
-            status.signal().is_none() && status.success(),
-            "the child ended with {status:?}"
-        );
-    }
-
     #[test]
     fn a_script_over_the_size_cap_is_left_to_the_js_path() {
         let mut s = String::from("var p = {};\n(function (g) {\n var w = this; g.x = [");
@@ -737,20 +735,5 @@ mod tests {
         s.push_str("];\n})(p);\n");
         assert!(s.len() > super::super::player_js::MAX_PLAYER_SCRIPT);
         assert!(preprocess(&s).is_none());
-    }
-
-    #[test]
-    fn ordinary_nesting_still_prepares() {
-        // The scan counts brackets, so it must not mistake a real player's nesting for an attack.
-        let mut s = String::from(TINY);
-        s = s.replace(
-            "var window = this;",
-            &format!(
-                "var window = this; var deep = {}1{};",
-                "[".repeat(200),
-                "]".repeat(200)
-            ),
-        );
-        assert!(preprocess(&s).is_some());
     }
 }

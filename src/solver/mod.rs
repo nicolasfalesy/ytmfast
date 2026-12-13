@@ -36,7 +36,7 @@
 //! the single JS context needs anyway. The thread ends when the `Solver` is dropped.
 
 pub mod player_js;
-mod prep;
+pub mod prep;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -210,13 +210,29 @@ enum Job {
 }
 
 impl Solver {
-    /// A solver that caches preprocessed players in `{cache_dir}/players/`.
+    /// A solver that caches preprocessed players in `{cache_dir}/players/`. It prepares a new
+    /// player in this process, which a hostile one can end: the daemon uses `with_prep_program`.
     pub fn new(cache_dir: PathBuf) -> Solver {
         Self::with_scripts(cache_dir, LIB_JS, CORE_JS)
     }
 
+    /// `new`, with each new player prepared in a child process (`prep::preprocess_in_child`).
+    /// `program` is this same binary.
+    pub fn with_prep_program(cache_dir: PathBuf, program: PathBuf) -> Solver {
+        Self::start(cache_dir, LIB_JS, CORE_JS, Some(program))
+    }
+
     /// `new` with stand-in scripts, so tests can check the `jsc` protocol.
     fn with_scripts(cache_dir: PathBuf, lib: &'static str, core: &'static str) -> Solver {
+        Self::start(cache_dir, lib, core, None)
+    }
+
+    fn start(
+        cache_dir: PathBuf,
+        lib: &'static str,
+        core: &'static str,
+        prep_program: Option<PathBuf>,
+    ) -> Solver {
         let players_dir = cache_dir.join("players");
         let (jobs, inbox) = mpsc::channel();
         let dir = players_dir.clone();
@@ -230,6 +246,7 @@ impl Solver {
                     core,
                     js: None,
                     players_dir: dir,
+                    prep_program,
                 };
                 // Ends when every `Sender` is gone, that is when the `Solver` is dropped.
                 while let Ok(job) = inbox.recv() {
@@ -338,6 +355,8 @@ struct Worker {
     /// leave half-built state behind, and a fresh context costs only the `lib` parse).
     js: Option<Js>,
     players_dir: PathBuf,
+    /// What to run the prep in; `None` runs it on this thread.
+    prep_program: Option<PathBuf>,
 }
 
 impl Worker {
@@ -438,7 +457,7 @@ impl Worker {
         };
         // The Rust prep first (`prep`: about 3 s and 190 MB less than `jsc`'s), then the kept
         // player answers. If either step fails, `jsc` below is the reference and gets a go.
-        match prep::preprocess(&code) {
+        match self.preprocess(&code) {
             Some(pre) => {
                 crate::trace::mark("player preprocessed");
                 let js = self.js()?;
@@ -477,7 +496,7 @@ impl Worker {
         if self.load(player_id)? {
             return Ok(());
         }
-        let Some(pre) = prep::preprocess(code) else {
+        let Some(pre) = self.preprocess(code) else {
             return Ok(());
         };
         let js = self.js()?;
@@ -485,6 +504,13 @@ impl Worker {
         js.answer(&[(ChallengeKind::N, vec![PROBE_N.into()])])?;
         self.store_preprocessed(player_id, &pre);
         Ok(())
+    }
+
+    fn preprocess(&self, code: &str) -> Option<String> {
+        match &self.prep_program {
+            Some(program) => prep::preprocess_in_child(program, code),
+            None => prep::preprocess(code),
+        }
     }
 
     fn store_preprocessed(&self, player_id: &str, pre: &str) {
