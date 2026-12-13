@@ -558,6 +558,38 @@ async fn end_of_song_fades_over_the_last_part_and_pauses_at_the_next_song() {
 }
 
 #[tokio::test]
+async fn seeking_back_during_the_end_of_song_fade_brings_the_sound_back() {
+    let mut r = rig(Setup {
+        pages: vec![ok("PLlist", 0, "AB", None)],
+        fade_ms: Some(800),
+        ..Setup::default()
+    })
+    .await;
+    r.play_list("PLlist", None).await;
+    r.until_song(&vid('A'), PlayState::Playing).await;
+    r.send(EngineCmd::Sleep(SleepSet::SongEnd)).await;
+    sample_volumes(&r, || r.stats.volume() < 0.5).await;
+    assert!(r.stats.volume() < 0.5, "the fade has begun");
+    let fading = |s: &Status| s.sleep.is_some_and(|v| v.fading);
+    until_state(&mut r, fading).await;
+    r.send(EngineCmd::Seek(0.1)).await;
+    // The clients hear that it stopped fading.
+    until_state(&mut r, |s| !fading(s)).await;
+    eventually("the sound is back", || r.stats.volume() == 1.0).await;
+    // The song is 2 s: over a second to go before the new fade, at the full volume.
+    let t = std::time::Instant::now();
+    let seen = sample_volumes(&r, || t.elapsed() > Duration::from_millis(400)).await;
+    assert_eq!(seen, [1.0]);
+    let s = r.status().await;
+    assert_eq!(s.state, PlayState::Playing);
+    assert!(s.sleep.is_some(), "still set");
+    // And it still fades out over the song's end, and pauses on the next.
+    let seen = sample_volumes(&r, || r.stats.paused()).await;
+    assert!(seen.len() >= 4, "{seen:?}");
+    r.until_song(&vid('B'), PlayState::Paused).await;
+}
+
+#[tokio::test]
 async fn end_of_song_follows_a_skip_to_the_new_song() {
     let mut r = rig(Setup {
         pages: vec![ok("PLlist", 0, "ABC", None)],

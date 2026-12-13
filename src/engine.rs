@@ -2109,6 +2109,10 @@ impl Engine {
         if self.seek_ends_song(seconds) {
             return self.advance(false, false);
         }
+        // An "end of the song" fade was for the second the song was at: from the new one the
+        // timer works out its fade again (`sleep_wake`), at the listener's volume until then.
+        let was_fading = self.sleep_fading();
+        self.sleep_song_changed();
         let mut at = seconds.max(0.0);
         if let Some(len) = self.status.meta.as_ref().map(|m| m.length_seconds)
             && len > 0
@@ -2141,6 +2145,9 @@ impl Engine {
         });
         self.seeked_to = Some(at);
         self.save_soon();
+        if was_fading {
+            self.emit_state_unsaved();
+        }
     }
 
     /// The output's volume was changed in a mixer: the status shows it and it is saved, but

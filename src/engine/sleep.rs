@@ -179,7 +179,9 @@ impl Engine {
         if length == 0 {
             return None;
         }
-        let left = f64::from(length) - self.player.position();
+        // Just after a seek the audio thread's position is still the old one.
+        let at = self.seeked_to.unwrap_or_else(|| self.player.position());
+        let left = f64::from(length) - at;
         Some(Duration::from_secs_f64(left.max(0.0)))
     }
 
