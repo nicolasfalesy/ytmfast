@@ -58,6 +58,8 @@ use crate::error::Error;
 /// Bundled so the solver needs nothing at run time and can't be swapped on disk.
 const LIB_JS: &str = include_str!("../../assets/ejs/lib.min.js");
 const CORE_JS: &str = include_str!("../../assets/ejs/core.min.js");
+/// Their version, as its file has it (new line included): only ever compared with itself.
+pub const EJS_VERSION: &str = include_str!("../../assets/ejs/VERSION");
 
 /// What `core` finds in a bigger runtime, given the way yt-dlp's `ejs.py` gives it: `require`
 /// for the two libraries, and `structuredClone` for plain syntax tree nodes (QuickJS has

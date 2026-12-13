@@ -30,7 +30,7 @@ use crate::error::Error;
 use crate::innertube::{AudioFormat, Innertube, PlayerResponse, Tracking, clean_artist, clients};
 use crate::net;
 use crate::report::ReportApi;
-use crate::solver::{ChallengeKind, ChallengeSolver, player_js};
+use crate::solver::{ChallengeKind, ChallengeSolver, EJS_VERSION, player_js};
 use crate::trace;
 use ytdlp::YtDlp;
 
@@ -56,7 +56,8 @@ pub const PLAYER_REFRESH_EVERY: Duration = Duration::from_secs(50 * 60);
 const FAILED_PLAYER_RETRY: Duration = Duration::from_secs(6 * 3600);
 
 /// The marker file `players/{id}.failed`: its mtime is when the solver failed on that
-/// version, so a restarted engine doesn't pay for the failure again.
+/// version, so a restarted engine doesn't pay for the failure again. It holds the version of
+/// the scripts that failed (`EJS_VERSION`): after an update the new ones try at once.
 const FAILED_SUFFIX: &str = "failed";
 
 /// oEmbed answers are a few hundred bytes.
@@ -462,7 +463,17 @@ impl Streams {
         let at = match failed.get(id) {
             Some(at) => Some(*at),
             None => {
-                let at = player_js::modified(&self.players_dir, id, FAILED_SUFFIX);
+                let at = player_js::modified(&self.players_dir, id, FAILED_SUFFIX).map(|at| {
+                    // Not `load_cached`: it would move the time of the failure to now.
+                    let by = player_js::cache_path(&self.players_dir, id, FAILED_SUFFIX)
+                        .and_then(|path| std::fs::read(path).ok());
+                    // Other scripts failed, not these: as stale as a mark can be.
+                    if by.as_deref() == Some(EJS_VERSION.as_bytes()) {
+                        at
+                    } else {
+                        UNIX_EPOCH
+                    }
+                });
                 if let Some(at) = at {
                     failed.insert(id.to_string(), at);
                 }
@@ -490,7 +501,7 @@ impl Streams {
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.to_string(), SystemTime::now());
         // A failed write only means a restarted engine tries this version once more.
-        if let Err(e) = player_js::store_cached(&self.players_dir, id, FAILED_SUFFIX, "") {
+        if let Err(e) = player_js::store_cached(&self.players_dir, id, FAILED_SUFFIX, EJS_VERSION) {
             eprintln!("ytmfast: could not note the failed player version: {e}");
         }
     }
