@@ -708,9 +708,10 @@ pub struct Engine {
     /// The current song is shown paused but was never loaded (a saved state, or the next song
     /// held after a failure while paused, see `hold`): a play loads it at `status.position`.
     restored: bool,
-    /// A seek's target, for the save it causes: the audio thread takes the seek a moment
-    /// later, so until then its position is still the old one (a paused song would be saved
-    /// at its old second, and stay so until the next save).
+    /// A seek's target, for the status and the save it causes: the audio thread takes the seek
+    /// a moment later, so until then its position is still the old one (a paused song would be
+    /// saved at its old second, and stay so until the next save). Cleared by the next tick, the
+    /// next save and the next song.
     seeked_to: Option<f64>,
     /// The playlist the queue came from (saved with the queue).
     source_playlist: Option<String>,
@@ -2109,6 +2110,10 @@ impl Engine {
         if self.seek_ends_song(seconds) {
             return self.advance(false, false);
         }
+        // An "end of the song" fade was for the second the song was at: from the new one the
+        // timer works out its fade again (`sleep_wake`), at the listener's volume until then.
+        let was_fading = self.sleep_fading();
+        self.sleep_song_changed();
         let mut at = seconds.max(0.0);
         if let Some(len) = self.status.meta.as_ref().map(|m| m.length_seconds)
             && len > 0
@@ -2141,6 +2146,9 @@ impl Engine {
         });
         self.seeked_to = Some(at);
         self.save_soon();
+        if was_fading {
+            self.emit_state_unsaved();
+        }
     }
 
     /// The output's volume was changed in a mixer: the status shows it and it is saved, but
@@ -2582,6 +2590,7 @@ impl Engine {
         self.skip_streak = 0;
         self.skip_cap = None;
         self.start_seconds = 0.0;
+        self.seeked_to = None;
         self.status.video_id = Some(item.song.video_id.clone());
         self.reset_liked();
         self.status.queue_id = Some(item.id);
@@ -2818,7 +2827,9 @@ impl Engine {
     /// (before that, the audio thread's position is still the old song's or zero).
     fn snapshot(&mut self) -> Status {
         if self.loaded && self.started {
-            self.status.position = self.player.position();
+            // Just after a seek the audio thread still says the old second: the clients would
+            // jump back to it until the next tick.
+            self.status.position = self.seeked_to.unwrap_or_else(|| self.player.position());
         }
         self.status.shuffle = self.queue.shuffle();
         self.status.repeat = self.queue.repeat();
@@ -5612,6 +5623,8 @@ mod tests {
         take_preloads(&mut engine).await;
         let ticket = engine.preload.as_ref().and_then(Preload::ticket).unwrap();
         let b = engine.queue.items()[1].id;
+        // A seek near A's end that no tick or save has cleared yet.
+        engine.seeked_to = Some(99.0);
         engine.on_audio(AudioEvent::Advanced(ticket));
         // B is current and playing, with no load (and no Buffering) of its own.
         assert_eq!(engine.status.video_id, Some(vid('B')));
@@ -5626,6 +5639,7 @@ mod tests {
             match e {
                 EngineEvent::State(s) => {
                     assert_ne!(s.state, PlayState::Buffering, "{s:?}");
+                    assert!(s.position < 99.0, "B is not at A's seek: {s:?}");
                 }
                 EngineEvent::Queue { current_id, .. } => saw_queue = current_id == Some(b),
                 _ => {}

@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 
 use ytmfast::solver::{ChallengeKind, ChallengeSolver, Solver};
 
-/// Cold: the player script is prepared (parsed and rewritten) and run: 204 ms.
-const COLD_MS: f64 = 245.0;
+/// Cold: the player script is prepared (parsed and rewritten) and run: 204 ms, and 22 ms more
+/// since the prep runs in a process of its own (2026-12-12: 245 against 222, 7 runs each in turn).
+const COLD_MS: f64 = 271.0;
 /// Warm start from the prepared copy on disk: 173 ms.
 const DISK_LOAD_MS: f64 = 208.0;
 /// The first solve on a loaded player (4.1 ms) and the later ones (2.0 ms).
@@ -112,13 +113,17 @@ async fn the_solver_stays_within_its_speed_and_memory_limits() {
     let speed = perf_common::speed_limits_apply("perf_solver");
     let (from, ids) = players_given();
 
-    // Cold, for each version in a fresh solver and a folder with no prepared copy.
+    // Cold, for each version in a fresh solver and a folder with no prepared copy, the prep in
+    // its own process as in the daemon.
     let mut cold = Vec::new();
     for id in &ids {
         let tmp = copy_into(&from, std::slice::from_ref(id), false);
         let code =
             std::fs::read_to_string(tmp.path().join(format!("players/{id}.base.js"))).unwrap();
-        let s = Solver::new(tmp.path().to_path_buf());
+        let s = Solver::with_prep_program(
+            tmp.path().to_path_buf(),
+            env!("CARGO_BIN_EXE_ytmfast").into(),
+        );
         cold.push(solve(&s, id, Some(code), "abcDEFghiJKLmnop").await);
     }
     let cold = perf_common::median(&mut cold);

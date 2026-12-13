@@ -1,6 +1,5 @@
-//! The cold solve's preprocessing, in Rust: what yt-dlp-ejs 0.8.0's `core.min.js` (with the
-//! 40b7a7d4 fix, see `prototype_helpers`) does to a new player version before its first
-//! solve (its function `u`), done with oxc's parser and a few text splices instead of
+//! The cold solve's preprocessing, in Rust: what yt-dlp-ejs 0.9.0's `core.min.js` does to a
+//! new player version before its first solve (its `preprocessPlayer`), done with oxc's parser and a few text splices instead of
 //! meriyah + astring running inside QuickJS.
 //!
 //! Why: in QuickJS that step parses the 3 MB player into a syntax tree and prints all of it
@@ -9,7 +8,7 @@
 //! minutes that evening. oxc parses the same player natively, and splicing the original text
 //! (instead of printing a new one) skips the printing step.
 //!
-//! What `u` does, and so what this does:
+//! What it does, and so what this does:
 //! 1. Find the function the player's code lives in: the only statement is
 //!    `(function(){...}).call(...)`, or the second of two is `(function(g){...})(...)`. In the
 //!    second form the function's first statement is dropped (`var window=this;`), so the
@@ -19,12 +18,18 @@
 //! 3. Find every function there whose own body calls `X.y("alr", "yes")`: the player's URL
 //!    builder, which applies the `n` and `sig` transforms. Each becomes a candidate solver, and
 //!    `_result.n` / `_result.sig` are set to code that tries every candidate and insists they
-//!    agree (the template texts below are `core`'s own).
+//!    agree (the template texts below are `core`'s own). `core` also finds a builder whose
+//!    strings sit in a table (`t[4]` for `"alr"`); this does not, and a player with no
+//!    builder it knows is one it doesn't recognise.
 //! 4. Put `core`'s stand-ins for `window`, `document` and friends in front of everything.
 //!
 //! The answer is checked against `jsc`'s on real players (`prep_matches_jsc`). Anything this
 //! doesn't recognise gives `None`, and the solver falls back to `jsc`, which stays the
 //! reference: when the `ejs` scripts are updated, this needs the same update.
+
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Command, ExitCode, Output, Stdio};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -34,7 +39,7 @@ use oxc_ast::ast::{
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::{GetSpan, SourceType, Span};
 
-/// `core`'s stand-ins for the browser globals the player touches (its `l`), verbatim.
+/// `core`'s stand-ins for the browser globals the player touches (its `setupNodes`), verbatim.
 const PRELUDE: &str = r#"
 if (typeof globalThis.XMLHttpRequest === "undefined") {
     globalThis.XMLHttpRequest = { prototype: {} };
@@ -68,9 +73,10 @@ if (typeof globalThis.self === "undefined") {
 if (typeof globalThis.window === "undefined") {
     globalThis.window = globalThis;
 }
+globalThis.window.location = globalThis.location;
 "#;
 
-/// `core`'s wrapper around one URL builder (its `a`): builds a URL with the challenges, runs
+/// `core`'s wrapper around one URL builder (its `createSolver`): builds a URL with the challenges, runs
 /// the builder's transform, reads the answers back. `{NAME}` is the builder's name.
 const BUILDER_CALL: &str = r#"({sig, n}) => {
   const url = ({NAME})("https://youtube.com/watch?v=yt-dlp-wins", "s", sig ? encodeURIComponent(sig) : undefined);
@@ -90,7 +96,7 @@ const BUILDER_CALL: &str = r#"({sig, n}) => {
   };
 }"#;
 
-/// `core`'s "try every candidate, they must agree" function (its `f`). `{LIST}` is the
+/// `core`'s "try every candidate, they must agree" function (its `multiTry`). `{LIST}` is the
 /// candidates.
 const ALL_AGREE: &str = r#"(_input) => {
   const _results = new Set();
@@ -111,39 +117,90 @@ const ALL_AGREE: &str = r#"(_input) => {
   return _results.values().next().value;
 }"#;
 
-/// How many brackets (`(`, `[`, `{`) may be open at once. Real players stay far below this
-/// (their deepest nesting is in the low hundreds); the parser's stack is good for much more.
-const MAX_NESTING: usize = 1000;
+/// The hidden command that runs `preprocess` in a process of its own (`main.rs`): the player
+/// on stdin, the answer on stdout.
+pub const CHILD_COMMAND: &str = "prep-player";
+/// The child's exit code for "not a player this knows".
+const UNKNOWN_PLAYER: u8 = 3;
 
-/// True when more than `limit` brackets are ever open at once. Counts every bracket byte,
-/// string and regex contents included: that can only over-count, and an over-count only
-/// sends the script to the QuickJS path, which gives the same answers.
-fn nests_deeper_than(src: &str, limit: usize) -> bool {
-    let mut depth = 0usize;
-    for b in src.bytes() {
-        match b {
-            b'(' | b'[' | b'{' => {
-                depth += 1;
-                if depth > limit {
-                    return true;
-                }
-            }
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
+/// `preprocess` in a child: `program` is this same binary.
+///
+/// Why a process: oxc recurses once per nesting level on the native stack, with or without
+/// brackets (`!!!!1`, `a=a=a=1`, `if(1)if(1)`), and has no limit to set. Overflowing that
+/// stack ends the whole process and cannot be caught, so a list of forms to refuse is only as
+/// good as the list. In a child it ends the child, whatever the script, and the player goes to
+/// the QuickJS path, which checks its own stack.
+pub fn preprocess_in_child(program: &Path, player: &str) -> Option<String> {
+    if player.len() > super::player_js::MAX_PLAYER_SCRIPT {
+        return None;
+    }
+    let run = || -> std::io::Result<Output> {
+        let mut child = Command::new(program)
+            .arg(CHILD_COMMAND)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        // The child reads everything before it writes anything, so this can't block on a full
+        // pipe. The end of this statement closes its stdin.
+        let sent = child
+            .stdin
+            .take()
+            .expect("piped above")
+            .write_all(player.as_bytes());
+        // Waited for even when the write failed: no zombie, and its exit says more.
+        let output = child.wait_with_output()?;
+        if output.status.success() {
+            sent?;
+        }
+        Ok(output)
+    };
+    match run() {
+        Ok(o) if o.status.success() => String::from_utf8(o.stdout).ok(),
+        Ok(o) if o.status.code() == Some(UNKNOWN_PLAYER.into()) => None,
+        Ok(o) => {
+            eprintln!("ytmfast: the player prep ended early ({})", o.status);
+            None
+        }
+        Err(e) => {
+            eprintln!("ytmfast: could not run the player prep: {e}");
+            None
         }
     }
-    false
+}
+
+/// The child's side of `preprocess_in_child`.
+pub fn child_main() -> ExitCode {
+    // An overflow here is expected of a hostile script, and the parent reports it: no core dump
+    // (it would hold the whole script, and raise the desktop's crash notice).
+    // SAFETY: sets one flag of this process; no pointers.
+    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) };
+    let mut player = String::new();
+    if let Err(e) = std::io::stdin().read_to_string(&mut player) {
+        eprintln!("ytmfast: the player prep could not read the player: {e}");
+        return ExitCode::FAILURE;
+    }
+    // A stack of a known size, whatever `ulimit -s` says.
+    let answer = std::thread::Builder::new()
+        .stack_size(super::THREAD_STACK)
+        .spawn(move || preprocess(&player))
+        .map(|t| t.join());
+    match answer {
+        Ok(Ok(Some(pre))) => match std::io::stdout().write_all(pre.as_bytes()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        },
+        Ok(Ok(None)) => ExitCode::from(UNKNOWN_PLAYER),
+        // No thread, or a panic (which has printed its own message).
+        _ => ExitCode::FAILURE,
+    }
 }
 
 /// The preprocessed player, as `jsc` would make it (same behaviour, not the same text), or
-/// `None` when the player doesn't have the shape `core` expects.
+/// `None` when the player doesn't have the shape `core` expects. A script nested too deep for
+/// the stack ends the process: the daemon calls `preprocess_in_child`.
 pub fn preprocess(player: &str) -> Option<String> {
-    // Before the parser: oxc recurses once per nesting level on this thread's stack (a
-    // script nested deeper than the stack is a stack overflow, which ends the whole daemon
-    // and not just this call), and its tree grows with the script's size, outside every
-    // QuickJS limit. Both are left to the QuickJS path, which has its own limits.
-    if player.len() > super::player_js::MAX_PLAYER_SCRIPT || nests_deeper_than(player, MAX_NESTING)
-    {
+    // Before the parser: its tree grows with the script's size, outside every QuickJS limit.
+    if player.len() > super::player_js::MAX_PLAYER_SCRIPT {
         return None;
     }
     let allocator = Allocator::default();
@@ -194,6 +251,9 @@ pub fn preprocess(player: &str) -> Option<String> {
         if let Some(name) = url_builder(statement) {
             builders.push(name.source_text(player));
         }
+    }
+    if builders.is_empty() {
+        return None;
     }
 
     let candidates = |kind: &str| -> String {
@@ -265,8 +325,8 @@ enum Shape<'a> {
 }
 
 /// How deep a name's shape may go. Real helper names are two or three levels (`g.z`); the
-/// cap keeps a hostile `a.b.b.b...` chain (one recursion per dot, and `nests_deeper_than`
-/// counts only brackets) from overflowing this thread's stack and ending the daemon.
+/// cap keeps a hostile `a.b.b.b...` chain (one recursion per dot) from overflowing this
+/// thread's stack.
 const MAX_SHAPE_DEPTH: usize = 64;
 
 /// The shape of an expression, or `None` for anything that isn't an identifier or a member
@@ -320,7 +380,7 @@ fn sets_prototype(statement: &Statement<'_>) -> bool {
     }
 }
 
-/// Step 2's keep list (`core`'s `findPrototypeHelpers`, from yt-dlp-ejs 40b7a7d4): the names
+/// Step 2's keep list (`core`'s `findPrototypeHelpers`): the names
 /// assigned a function whose own body sets some `X.prototype`, such as the player's
 /// inheritance helper `g.z = function (a, b) { a.prototype = Object.create(b.prototype); ...
 /// }`. Its top-level calls (`g.z(Sub, Base)`) must stay: player b485e332 and others run `new
@@ -364,7 +424,7 @@ fn kept_expression(e: &Expression<'_>, helpers: &[Shape<'_>]) -> bool {
     }
 }
 
-/// Step 3 for one statement (`core`'s `p`): the span of the name of the first function it
+/// Step 3 for one statement (`core`'s `extract`): the span of the name of the first function it
 /// defines whose own body calls `X.y("alr", "yes")`.
 fn url_builder(statement: &Statement<'_>) -> Option<Span> {
     let defs: Vec<(Span, &[Statement])> = match statement {
@@ -396,7 +456,7 @@ fn url_builder(statement: &Statement<'_>) -> Option<Span> {
             vec![(f.id.as_ref()?.span, &f.body.as_deref()?.statements)]
         }
         // `var a = function () {...}, b = ...`: once one declarator is a (not async) function
-        // expression, `core` looks inside every declarator with a block body.
+        // expression, `core` looks inside every plainly named one with a block body (not async).
         Statement::VariableDeclaration(v) => {
             let any_function = v
                 .declarations
@@ -408,9 +468,14 @@ fn url_builder(statement: &Statement<'_>) -> Option<Span> {
             v.declarations
                 .iter()
                 .filter_map(|d| {
+                    if !d.id.is_binding_identifier() {
+                        return None;
+                    }
                     let statements: &[Statement] = match d.init.as_ref()? {
-                        Expression::FunctionExpression(f) => &f.body.as_deref()?.statements,
-                        Expression::ArrowFunctionExpression(a) => match &a.body {
+                        Expression::FunctionExpression(f) if !f.r#async => {
+                            &f.body.as_deref()?.statements
+                        }
+                        Expression::ArrowFunctionExpression(a) if !a.r#async => match &a.body {
                             ArrowFunctionBody::FunctionBody(b) => &b.statements,
                             _ => return None,
                         },
@@ -614,7 +679,9 @@ mod tests {
     fn builder_detection_follows_core() {
         let found = |src: &str| -> Vec<String> {
             let player = format!("var p = {{}};\n(function (g) {{ var w = this; {src} }})(p);");
-            let pre = preprocess(&player).unwrap();
+            let Some(pre) = preprocess(&player) else {
+                return Vec::new(); // no builder: left to `jsc`
+            };
             let mut names = Vec::new();
             for line in pre.lines() {
                 if let Some(rest) = line.trim().strip_prefix("const url = (")
@@ -641,6 +708,12 @@ mod tests {
         );
         // Not builders: async, nested deeper, optional call, other strings, `+=`.
         assert!(found(&format!("g.h = async function () {{ {alr} }};")).is_empty());
+        assert!(
+            found(&format!(
+                "var m = async () => {{ {alr} }}, [o] = function () {{ {alr} }};"
+            ))
+            .is_empty()
+        );
         assert!(found(&format!("g.i = function () {{ if (1) {{ {alr} }} }};")).is_empty());
         assert!(found(r#"g.j = function () { u.set?.("alr", "yes"); };"#).is_empty());
         assert!(found(r#"g.k = function () { u.set("alr", "no"); };"#).is_empty());
@@ -655,63 +728,6 @@ mod tests {
         assert!(preprocess("f();").is_none());
     }
 
-    /// `[[[[ ... ]]]]` nested `depth` deep, inside the usual wrapper shape so the parser
-    /// reaches the deep part.
-    fn nested(depth: usize) -> String {
-        let mut s = String::from("var p = {};\n(function (g) {\n var w = this; g.x = ");
-        s.push_str(&"[".repeat(depth));
-        s.push_str(&"]".repeat(depth));
-        s.push_str(";\n})(p);\n");
-        s
-    }
-
-    /// Child side of `a_deeply_nested_player_is_left_to_the_js_path`: the prep on a thread
-    /// with the solver thread's stack. Does nothing unless the parent asks.
-    #[test]
-    fn child_prep_deep_nesting() {
-        if std::env::var_os("YTMFAST_PREP_CHILD").is_none() {
-            return;
-        }
-        let src = nested(2_000_000);
-        assert!(src.len() < crate::net::MAX_ANSWER);
-        let t = std::thread::Builder::new()
-            .stack_size(super::super::THREAD_STACK)
-            .spawn(move || preprocess(&src).is_none())
-            .unwrap();
-        assert!(
-            t.join().unwrap(),
-            "a script this deep must be left to the JS path"
-        );
-    }
-
-    /// A script nested deeper than the thread's stack would overflow the native stack: a
-    /// SIGSEGV, not a panic, so it would end the whole daemon (and a cached copy would end it
-    /// again at every restart). Run in a child process, from a copy named `omarchy-crash-*` so
-    /// the crash watcher stays quiet.
-    #[test]
-    fn a_deeply_nested_player_is_left_to_the_js_path() {
-        use std::os::unix::process::ExitStatusExt;
-        if std::env::var_os("YTMFAST_PREP_CHILD").is_some() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let copy = dir.path().join("omarchy-crash-ytmfast");
-        std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
-        let status = std::process::Command::new(&copy)
-            .args([
-                "--exact",
-                "solver::prep::tests::child_prep_deep_nesting",
-                "--nocapture",
-            ])
-            .env("YTMFAST_PREP_CHILD", "1")
-            .status()
-            .unwrap();
-        assert!(
-            status.signal().is_none() && status.success(),
-            "the child ended with {status:?}"
-        );
-    }
-
     #[test]
     fn a_script_over_the_size_cap_is_left_to_the_js_path() {
         let mut s = String::from("var p = {};\n(function (g) {\n var w = this; g.x = [");
@@ -719,20 +735,5 @@ mod tests {
         s.push_str("];\n})(p);\n");
         assert!(s.len() > super::super::player_js::MAX_PLAYER_SCRIPT);
         assert!(preprocess(&s).is_none());
-    }
-
-    #[test]
-    fn ordinary_nesting_still_prepares() {
-        // The scan counts brackets, so it must not mistake a real player's nesting for an attack.
-        let mut s = String::from(TINY);
-        s = s.replace(
-            "var window = this;",
-            &format!(
-                "var window = this; var deep = {}1{};",
-                "[".repeat(200),
-                "]".repeat(200)
-            ),
-        );
-        assert!(preprocess(&s).is_some());
     }
 }

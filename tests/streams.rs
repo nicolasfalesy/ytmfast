@@ -1009,7 +1009,9 @@ async fn stale_failure_is_retried() {
     let players = r.cache.path().join("players");
     std::fs::create_dir_all(&players).unwrap();
     let marker = players.join(format!("{PLAYER}.failed"));
-    std::fs::write(&marker, "").unwrap();
+    // These scripts' own mark, so only its age can make it stale.
+    let scripts = include_str!("../assets/ejs/VERSION");
+    std::fs::write(&marker, scripts).unwrap();
     std::fs::File::options()
         .write(true)
         .open(&marker)
@@ -1022,10 +1024,32 @@ async fn stale_failure_is_retried() {
     assert!(!marker.exists(), "a success clears the mark");
 
     // A fresh mark is honoured.
-    std::fs::write(&marker, "").unwrap();
+    std::fs::write(&marker, scripts).unwrap();
     let restarted = r.restart();
     assert!(restarted.resolve_fresh(VIDEO).await.is_err());
     assert_eq!(r.solver.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_failure_of_older_scripts_is_retried_at_once() {
+    // A fresh mark left by the scripts before an update (or, empty, by a program from
+    // before marks said whose they are): the new scripts may solve the player.
+    for old in ["0.8.0\n", ""] {
+        let expire = now() + 6 * 3600;
+        let r = rig(
+            Some(answer(url_format(&stream_url(expire, "&n=abc")))),
+            FakeSolver::mapping(&[("abc", "def")]),
+            FakeYtDlp::failing(),
+        )
+        .await;
+        let players = r.cache.path().join("players");
+        std::fs::create_dir_all(&players).unwrap();
+        let marker = players.join(format!("{PLAYER}.failed"));
+        std::fs::write(&marker, old).unwrap();
+        let s = r.streams.resolve_fresh(VIDEO).await.unwrap();
+        assert_eq!(s.url, stream_url(expire, "&n=def"), "{old:?}");
+        assert!(!marker.exists(), "a success clears the mark: {old:?}");
+    }
 }
 
 #[tokio::test]
@@ -1151,17 +1175,13 @@ async fn ytdlp_cookie_file_removed() {
         "-q",
         "774/141/bestaudio",
         "-j",
-        "youtube:player_js_variant=tv",
         "https://music.youtube.com/watch?v=testvideo01",
     ] {
         assert!(args.iter().any(|a| a == want), "{want} in {args:?}");
     }
-    // The value alone would be read as a second URL: it needs its flag right before it.
-    let at = args
-        .iter()
-        .position(|a| a == "youtube:player_js_variant=tv")
-        .unwrap();
-    assert_eq!(args[at - 1], "--extractor-args");
+    // yt-dlp picks the player script itself: `player_js_variant=tv` made 2026.12.06 fail on
+    // the players it names "tcl" (KeyError), and nothing said so.
+    assert!(!args.iter().any(|a| a == "--extractor-args"), "{args:?}");
 }
 
 #[tokio::test]

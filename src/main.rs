@@ -23,7 +23,7 @@ use ytmfast::error::Error;
 use ytmfast::innertube::{self, Account, Innertube, Renew, clients};
 use ytmfast::paths;
 use ytmfast::report::Reporter;
-use ytmfast::solver::Solver;
+use ytmfast::solver::{Solver, prep};
 use ytmfast::state;
 use ytmfast::streams::lazy::{self, LazySession};
 use ytmfast::streams::ytdlp::{self, YtDlpCommand};
@@ -68,6 +68,8 @@ enum Command {
         profile: Option<PathBuf>,
     },
     Play(PlayArgs),
+    /// The solver's own child (`prep::preprocess_in_child`): not in the usage text.
+    PrepPlayer,
     Version,
     Help,
     /// Anything we don't understand: print usage and exit 2.
@@ -99,6 +101,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Command {
         ["daemon", rest @ ..] => parse_daemon(rest).unwrap_or(Command::Usage),
         ["import-session", rest @ ..] => parse_import(rest).unwrap_or(Command::Usage),
         ["play", rest @ ..] => parse_play(rest).map_or(Command::Usage, Command::Play),
+        [prep::CHILD_COMMAND] => Command::PrepPlayer,
         ["-V" | "--version"] => Command::Version,
         ["-h" | "--help"] => Command::Help,
         _ => Command::Usage,
@@ -332,6 +335,8 @@ struct BraveRenew {
     /// Brave rewrites the file every half minute or so while browsing, but the size and time
     /// alone show when it didn't, and that check costs one `stat`.
     last_look: Mutex<Option<(u64, std::time::SystemTime, Option<i64>)>>,
+    /// The last read failed, and the log says so.
+    read_failed: Mutex<bool>,
 }
 
 impl BraveRenew {
@@ -339,6 +344,25 @@ impl BraveRenew {
         BraveRenew {
             profile,
             last_look: Mutex::new(None),
+            read_failed: Mutex::new(false),
+        }
+    }
+
+    /// The log line for a read of the sign-in stamp, if it is news: the first failure after a
+    /// read that worked. Why: while it fails the engine does not follow Brave's sign-in, and
+    /// the only other sign of that is YouTube signing it out.
+    fn news(&self, read: &Result<Option<i64>, Error>) -> Option<String> {
+        let failed = read.is_err();
+        let before = std::mem::replace(
+            &mut *self.read_failed.lock().unwrap_or_else(|e| e.into_inner()),
+            failed,
+        );
+        match read {
+            // The errors are fixed texts (no cookie, no path).
+            Err(e) if !before => Some(format!(
+                "ytmfast: can't follow Brave's sign-in for now ({e})"
+            )),
+            _ => None,
         }
     }
 }
@@ -390,7 +414,11 @@ impl Renew for BraveRenew {
         {
             return stamp;
         }
-        let stamp = chromium::brave_sign_in_stamp(&self.profile).ok().flatten();
+        let read = chromium::brave_sign_in_stamp(&self.profile);
+        if let Some(line) = self.news(&read) {
+            eprintln!("{line}");
+        }
+        let stamp = read.ok().flatten();
         *last = Some((key.0, key.1, stamp));
         stamp
     }
@@ -525,7 +553,11 @@ fn backend() -> Result<Arc<LazySession>, String> {
         let resolver = Arc::new(Streams::new(
             api.clone(),
             session,
-            Arc::new(Solver::new(cache.clone())),
+            // This very program, even after an update has replaced its file.
+            Arc::new(Solver::with_prep_program(
+                cache.clone(),
+                "/proc/self/exe".into(),
+            )),
             Arc::new(YtDlpCommand::new(runtime_dir.clone())),
             cache.clone(),
         ));
@@ -771,6 +803,7 @@ fn main() -> ExitCode {
         Command::Daemon { null_sink, stay } => daemon(null_sink, stay),
         Command::ImportSession { source, profile } => import_session(source, profile),
         Command::Play(args) => play(args),
+        Command::PrepPlayer => prep::child_main(),
         Command::Version => {
             println!("ytmfast {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -1062,5 +1095,33 @@ mod tests {
             Some(PathBuf::from("/c/BraveSoftware/Brave-Origin/Default"))
         );
         assert_eq!(default_brave_origin_profile_in(&env(&[])), None);
+    }
+
+    #[test]
+    fn an_unreadable_brave_cookie_file_is_said_once_until_it_reads_again() {
+        let failed = || {
+            Err(Error::Internal(
+                "could not read the Cookies database".into(),
+            ))
+        };
+        let brave = BraveRenew::new(PathBuf::new());
+        let line = brave.news(&failed()).expect("the first failure is said");
+        assert!(
+            line.contains("could not read the Cookies database"),
+            "{line}"
+        );
+        // Brave rewrites the file twice a minute: the same news again is no news.
+        assert_eq!(brave.news(&failed()), None);
+        assert_eq!(brave.news(&Ok(None)), None);
+        assert!(brave.news(&failed()).is_some());
+    }
+
+    #[test]
+    fn a_damaged_brave_cookie_file_has_no_stamp_and_is_noted() {
+        let profile = tempfile::tempdir().unwrap();
+        std::fs::write(profile.path().join("Cookies"), "not a database").unwrap();
+        let brave = BraveRenew::new(profile.path().to_owned());
+        assert_eq!(brave.stamp(), None);
+        assert!(*brave.read_failed.lock().unwrap());
     }
 }
