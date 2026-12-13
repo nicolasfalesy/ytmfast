@@ -335,6 +335,8 @@ struct BraveRenew {
     /// Brave rewrites the file every half minute or so while browsing, but the size and time
     /// alone show when it didn't, and that check costs one `stat`.
     last_look: Mutex<Option<(u64, std::time::SystemTime, Option<i64>)>>,
+    /// The last read failed, and the log says so.
+    read_failed: Mutex<bool>,
 }
 
 impl BraveRenew {
@@ -342,6 +344,25 @@ impl BraveRenew {
         BraveRenew {
             profile,
             last_look: Mutex::new(None),
+            read_failed: Mutex::new(false),
+        }
+    }
+
+    /// The log line for a read of the sign-in stamp, if it is news: the first failure after a
+    /// read that worked. Why: while it fails the engine does not follow Brave's sign-in, and
+    /// the only other sign of that is YouTube signing it out.
+    fn news(&self, read: &Result<Option<i64>, Error>) -> Option<String> {
+        let failed = read.is_err();
+        let before = std::mem::replace(
+            &mut *self.read_failed.lock().unwrap_or_else(|e| e.into_inner()),
+            failed,
+        );
+        match read {
+            // The errors are fixed texts (no cookie, no path).
+            Err(e) if !before => Some(format!(
+                "ytmfast: can't follow Brave's sign-in for now ({e})"
+            )),
+            _ => None,
         }
     }
 }
@@ -393,7 +414,11 @@ impl Renew for BraveRenew {
         {
             return stamp;
         }
-        let stamp = chromium::brave_sign_in_stamp(&self.profile).ok().flatten();
+        let read = chromium::brave_sign_in_stamp(&self.profile);
+        if let Some(line) = self.news(&read) {
+            eprintln!("{line}");
+        }
+        let stamp = read.ok().flatten();
         *last = Some((key.0, key.1, stamp));
         stamp
     }
@@ -1070,5 +1095,33 @@ mod tests {
             Some(PathBuf::from("/c/BraveSoftware/Brave-Origin/Default"))
         );
         assert_eq!(default_brave_origin_profile_in(&env(&[])), None);
+    }
+
+    #[test]
+    fn an_unreadable_brave_cookie_file_is_said_once_until_it_reads_again() {
+        let failed = || {
+            Err(Error::Internal(
+                "could not read the Cookies database".into(),
+            ))
+        };
+        let brave = BraveRenew::new(PathBuf::new());
+        let line = brave.news(&failed()).expect("the first failure is said");
+        assert!(
+            line.contains("could not read the Cookies database"),
+            "{line}"
+        );
+        // Brave rewrites the file twice a minute: the same news again is no news.
+        assert_eq!(brave.news(&failed()), None);
+        assert_eq!(brave.news(&Ok(None)), None);
+        assert!(brave.news(&failed()).is_some());
+    }
+
+    #[test]
+    fn a_damaged_brave_cookie_file_has_no_stamp_and_is_noted() {
+        let profile = tempfile::tempdir().unwrap();
+        std::fs::write(profile.path().join("Cookies"), "not a database").unwrap();
+        let brave = BraveRenew::new(profile.path().to_owned());
+        assert_eq!(brave.stamp(), None);
+        assert!(*brave.read_failed.lock().unwrap());
     }
 }
