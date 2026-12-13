@@ -26,7 +26,7 @@ fn session() -> Session {
         cookies: vec![Cookie {
             domain: ".youtube.com".into(),
             name: "SID".into(),
-            value: "fake".into(),
+            value: "fake-session-value".into(),
             path: "/".into(),
             secure: true,
             expires_utc: None,
@@ -191,4 +191,44 @@ async fn an_answer_under_the_cap_still_comes_back_whole() {
     let _turn = ONE_AT_A_TIME.lock().await;
     let (out, _) = run("printf '{\"id\":\"x\"}'").await;
     assert_eq!(out.unwrap(), b"{\"id\":\"x\"}");
+}
+
+#[tokio::test]
+async fn a_failure_says_why_without_links_or_cookies() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let (out, _) = run(
+        "echo 'some earlier line' >&2
+         echo \"ERROR: [youtube] x: An extractor error (caused by KeyError('tv')); see  https://example.com/a?sig=TOKEN1 rr2.googlevideo.com/videoplayback?sig=TOKEN2 SID=fake-session-value (fake-session-value) $(printf 'L%.0s' $(seq 60))\" >&2
+         echo '  a note under it' >&2
+         exit 1",
+    )
+    .await;
+    let said = out.unwrap_err().to_string();
+    assert!(said.contains("status 1"), "{said}");
+    assert!(
+        said.contains("ERROR: [youtube] x: An extractor error (caused by KeyError('tv'));"),
+        "{said}"
+    );
+    for secret in ["://", "TOKEN", "googlevideo", "fake-session-value", "LLLL"] {
+        assert!(!said.contains(secret), "{secret} is in: {said}");
+    }
+}
+
+#[tokio::test]
+async fn a_failure_with_a_flood_of_messages_keeps_only_the_end() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let _ = std::fs::write("/proc/self/clear_refs", "5");
+    let before = peak_kib();
+    // 160 MiB on one line, then the reason: it must neither block yt-dlp nor be held.
+    let (out, _) =
+        run("head -c 167772160 /dev/zero | tr '\\0' 'a' >&2; echo >&2; echo 'ERROR: the end' >&2; exit 1")
+            .await;
+    let grew_mib = peak_kib().saturating_sub(before) / 1024;
+    assert!(out.unwrap_err().to_string().ends_with("ERROR: the end"));
+    assert!(grew_mib < 16, "held about {grew_mib} MiB of messages");
+
+    // A line whose start is gone is not shown: its first word can be half a token.
+    let (out, _) =
+        run("{ head -c 9000 /dev/zero | tr '\\0' 'a'; echo ' the end'; } >&2; exit 1").await;
+    assert!(out.unwrap_err().to_string().ends_with("status 1"));
 }

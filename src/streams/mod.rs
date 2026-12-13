@@ -233,7 +233,8 @@ impl Streams {
                 }
             },
             Err(e) => {
-                eprintln!("ytmfast: yt-dlp failed too ({})", e.code());
+                // With its message: `YtDlp`'s errors carry no link or cookie (`ytdlp::why`).
+                eprintln!("ytmfast: yt-dlp failed too ({e})");
                 Err(own)
             }
         }

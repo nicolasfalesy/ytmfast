@@ -31,7 +31,8 @@ pub const TIMEOUT: Duration = Duration::from_secs(30);
 #[async_trait]
 pub trait YtDlp: Send + Sync {
     /// yt-dlp's `-j` answer (the chosen format's details as JSON) for `video_id`, signed in
-    /// with `session`.
+    /// with `session`. An error's message goes in the journal: it must hold no link and no
+    /// cookie.
     async fn info_json(&self, video_id: &str, session: &Session) -> Result<Vec<u8>, Error>;
 }
 
@@ -150,19 +151,12 @@ impl YtDlp for YtDlpCommand {
             .args(["--no-warnings", "-q", "--cookies"])
             .arg(&cookies)
             .args(["-f", "774/141/bestaudio", "-j"])
-            // YouTube's TV player script, the default since yt-dlp 2026.11.23: older yt-dlp
-            // fetches the web one, whose new versions (b485e332 and others, 2026-11-23) its
-            // solver can't run, so every song failed (2026-11-27, Arch still on 2026.10.26).
-            // Drop it once Arch ships 2026.11.23 or newer, unless upstream's default has moved
-            // again. A yt-dlp that stops knowing the value only warns, which `--no-warnings`
-            // hides: songs then fail with no hint of why.
-            .args(["--extractor-args", "youtube:player_js_variant=tv"])
             .arg(format!("https://music.youtube.com/watch?v={video_id}"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            // Not read: yt-dlp's messages can quote stream links (ruling R6), and the exit
-            // status says enough.
-            .stderr(Stdio::null())
+            // Its last error line goes in the journal (`why`): without it, all the journal said
+            // of a yt-dlp that can't read any song was `stream_failed`.
+            .stderr(Stdio::piped())
             // Its own process group, so stopping it (timeout or cancel) kills yt-dlp's
             // children too: it runs a JS runtime for the same challenges.
             .process_group(0)
@@ -177,6 +171,10 @@ impl YtDlp for YtDlpCommand {
 
         let mut stdout = child
             .stdout
+            .take()
+            .ok_or_else(|| Error::StreamFailed("yt-dlp failed".into()))?;
+        let stderr = child
+            .stderr
             .take()
             .ok_or_else(|| Error::StreamFailed("yt-dlp failed".into()))?;
         // The answer is read as it comes and cut off one byte past the cap, so a runaway
@@ -198,7 +196,9 @@ impl YtDlp for YtDlpCommand {
                 .map_err(|_| Error::StreamFailed("yt-dlp failed".into()))?;
             Ok((status, answer))
         };
-        let (status, answer) = match tokio::time::timeout(self.timeout, run).await {
+        // Both at once: yt-dlp would stop at a full pipe nobody reads.
+        let run = async { tokio::try_join!(run, async { Ok(last_part(stderr).await) }) };
+        let ((status, answer), messages) = match tokio::time::timeout(self.timeout, run).await {
             Ok(done) => done?,
             Err(_) => {
                 return Err(Error::StreamFailed(format!(
@@ -211,13 +211,65 @@ impl YtDlp for YtDlpCommand {
         group.0 = None;
         drop(folder);
         if !status.success() {
-            return Err(Error::StreamFailed(match status.code() {
+            let how = match status.code() {
                 Some(code) => format!("yt-dlp exited with status {code}"),
                 None => "yt-dlp was killed".into(),
+            };
+            return Err(Error::StreamFailed(match why(&messages, session) {
+                Some(line) => format!("{how}: {line}"),
+                None => how,
             }));
         }
         Ok(answer)
     }
+}
+
+/// The last whole lines (a few KiB) of what yt-dlp writes to `stderr`, read to the end so it
+/// never blocks.
+async fn last_part(mut stderr: tokio::process::ChildStderr) -> Vec<u8> {
+    const KEPT: usize = 4096;
+    let mut end = Vec::new();
+    let mut cut = false;
+    // A read error ends it like the end of the text does: the messages are only for the log.
+    while matches!(stderr.read_buf(&mut end).await, Ok(n) if n > 0) {
+        if end.len() > 2 * KEPT {
+            end.drain(..end.len() - KEPT);
+            cut = true;
+        }
+    }
+    if cut {
+        // The first line lost its start: what is left of a token there looks like a word.
+        let rest = end.iter().position(|b| *b == b'\n').map(|i| i + 1);
+        end.drain(..rest.unwrap_or(end.len()));
+    }
+    end
+}
+
+/// yt-dlp's last error line (else its last line), fit for the journal (ruling R6): every word
+/// that is or could be part of a link, a token or a cookie is replaced by `<redacted>`.
+fn why(messages: &[u8], session: &Session) -> Option<String> {
+    let text = String::from_utf8_lossy(messages);
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty()).rev();
+    let last = lines.clone().next()?;
+    let mut line = lines
+        .find(|l| l.starts_with("ERROR"))
+        .unwrap_or(last)
+        .to_string();
+    for c in &session.cookies {
+        // A shorter value is no secret, and would also cut up ordinary words.
+        if c.value.len() >= 8 {
+            line = line.replace(&c.value, "<redacted>");
+        }
+    }
+    let line = crate::text::clean(&line);
+    let words: Vec<&str> = line
+        .split_whitespace()
+        .map(|w| {
+            let plain = w.len() <= 40 && !w.contains(['/', '=', '%', '&']);
+            if plain { w } else { "<redacted>" }
+        })
+        .collect();
+    Some(words.join(" ").chars().take(300).collect())
 }
 
 /// Kills a process group when dropped, unless its id was taken out (`None`).
