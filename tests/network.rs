@@ -59,7 +59,10 @@ async fn streams(solver: Arc<dyn ChallengeSolver>, ytdlp: Arc<dyn YtDlp>) -> Str
 }
 
 fn real_solver() -> Arc<dyn ChallengeSolver> {
-    Arc::new(Solver::new(paths::cache_dir().unwrap()))
+    Arc::new(Solver::with_program(
+        paths::cache_dir().unwrap(),
+        env!("CARGO_BIN_EXE_ytmfast").into(),
+    ))
 }
 
 fn real_ytdlp() -> Arc<dyn YtDlp> {

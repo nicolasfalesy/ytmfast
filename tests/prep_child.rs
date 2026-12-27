@@ -68,7 +68,7 @@ async fn the_engine_outlives_scripts_nested_deeper_than_the_stack() {
     let _turn = ONE_AT_A_TIME.lock().await;
     no_core_dump();
     let tmp = tempfile::tempdir().unwrap();
-    let solver = Solver::with_prep_program(tmp.path().join("cache"), program(tmp.path()));
+    let solver = Solver::with_program(tmp.path().join("cache"), program(tmp.path()));
     for (i, (name, script)) in too_deep().into_iter().enumerate() {
         eprintln!("{name}");
         solver.prepare(&format!("deadbee{i}"), player(&script));
