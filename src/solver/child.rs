@@ -83,9 +83,13 @@ const MAX_TEXT: usize = 2 * player_js::MAX_PLAYER_SCRIPT;
 
 /// Writes `message` with `text`: a JSON line that ends with the text's length, then the text as it
 /// is. The text is megabytes of script, which JSON would escape on one side and parse on the other.
+/// Nothing is written, and the error is `InvalidData`, when `receive` would refuse it.
 fn send(to: &mut impl Write, message: &impl Serialize, text: &str) -> io::Result<()> {
     let mut line = serde_json::to_vec(&(message, text.len()))?;
     line.push(b'\n');
+    if line.len() as u64 > MAX_LINE || text.len() > MAX_TEXT {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     to.write_all(&line)?;
     to.write_all(text.as_bytes())?;
     to.flush()
@@ -150,18 +154,16 @@ impl Scripts {
         })
     }
 
-    /// True when it can take a call. Waits for the clean-up after the last one, which can end it.
-    pub(super) fn ready(&mut self) -> bool {
-        if std::mem::take(&mut self.cleaning_up) {
-            let mut done = [0];
-            if self.from.read_exact(&mut done).is_err() || done != *b"\n" {
-                return false;
-            }
+    /// Waits until it can take a call. The error, and the end of its use, when it has died since the
+    /// last one: in the clean-up after it, or from outside while it waited (out of memory, say).
+    pub(super) fn ready(&mut self) -> Result<(), Error> {
+        let cleaned_up =
+            !std::mem::take(&mut self.cleaning_up) || self.from.read_exact(&mut [0]).is_ok();
+        let runs = |p: &mut Child| matches!(p.try_wait(), Ok(None));
+        if cleaned_up && self.process.as_mut().is_none_or(runs) {
+            return Ok(());
         }
-        // Ended from outside while it waited (out of memory, say).
-        self.process
-            .as_mut()
-            .is_none_or(|p| matches!(p.try_wait(), Ok(None)))
+        Err(self.ended(CALL_LIMIT))
     }
 
     /// One call. After an error it can't be used again.
@@ -170,9 +172,7 @@ impl Scripts {
         call: &Call,
         text: &str,
     ) -> Result<(Vec<Answers>, String), Error> {
-        // An error here means the process is gone, and so is its reply: said once, below.
-        let _ = send(&mut self.to, call, text);
-        match receive(&mut self.from) {
+        match send(&mut self.to, call, text).and_then(|()| receive(&mut self.from)) {
             // Checked, not trusted: the script had this process to itself.
             Ok((Reply::Answers(answers), text)) if call.answered_by(&answers) => {
                 self.cleaning_up = true;
@@ -228,6 +228,11 @@ pub fn child_main() -> ExitCode {
         libc::prctl(libc::PR_SET_NAME, c"ytmfast-solver".as_ptr());
         // The time limit is this signal's own default, which ends the process.
         libc::signal(libc::SIGALRM, libc::SIG_DFL);
+        // A blocked signal does nothing, and whoever started the engine may have blocked it.
+        let mut alarm: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut alarm);
+        libc::sigaddset(&mut alarm, libc::SIGALRM);
+        libc::sigprocmask(libc::SIG_UNBLOCK, &alarm, std::ptr::null_mut());
         // One thread does all the work here, so glibc's second heap for it is only holes: 1.3 MB
         // of 29.8 with a player loaded (2026-12-27).
         #[cfg(target_env = "gnu")]
@@ -279,11 +284,21 @@ fn serve(
             Ok((answers, text)) => send(&mut to, &Reply::Answers(answers), &text),
             Err(message) => send(&mut to, &Reply::Failed(message), ""),
         };
+        let sent = match sent {
+            // No real answer is this long. Said as the script's fault, which it is.
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                send(&mut to, &Reply::Failed("its answer is too long".into()), "")
+            }
+            sent => sent,
+        };
         drop(text);
         // After the reply, so the engine doesn't wait for it: each call leaves megabytes of
         // player text and bytecode behind, and QuickJS frees cycles only in a GC pass.
         limit(CALL_LIMIT);
-        js.finish_jobs();
+        // Not right after loading: a player's answers don't wait for what it left for later.
+        if !matches!(call, Call::Load) {
+            js.finish_jobs();
+        }
         js.rt.run_gc();
         // QuickJS frees into malloc, and glibc keeps freed pages in the process: without this
         // a cold solve (about 190 MiB at its peak) leaves it at that size for good.

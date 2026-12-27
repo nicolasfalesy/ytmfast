@@ -31,7 +31,7 @@ the cost (full method in [docs/benchmarks.md](docs/benchmarks.md)):
 
 The power figure is step 1's (when the engine used 31.5 MB and 0.51% CPU); it was not measured again for step 2.
 Step 3 did not change how songs play, so these are step 2's figures; its own (page load times, and memory while
-browsing) are in the benchmarks file.
+browsing) are in the benchmarks file. Since 2026-12-27 YouTube's player script runs in a second process.
 
 Coming next: **step 4, the widget.** The Omarchy bar widget switches to the engine. Its engine side is under way:
 lyrics are now timed, word by word from KuGou and line by line from LRCLIB (both free, keyless services), with
@@ -123,7 +123,7 @@ socket protocol is described in [docs/protocol.md](docs/protocol.md).
 
 To start the engine at login and keep it up instead (`ytmfast daemon --stay`; paused, it uses
 no CPU; it takes about 10 MB when it starts and about 55 to 60 MB once it has played a song,
-because it then keeps YouTube's player loaded so the next song starts fast), add the drop-in
+because it then keeps YouTube's player loaded, in a second process, so the next song starts fast), add the drop-in
 and have the login target pull it in:
 
 ```sh

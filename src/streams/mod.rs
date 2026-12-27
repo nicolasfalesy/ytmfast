@@ -262,7 +262,7 @@ impl Streams {
         known: Option<&TrackMeta>,
     ) -> Result<Stream, Error> {
         let (player_id, sts, mut code) = self.current_player(fresh).await?;
-        // Loads the kept player on the solver thread while the `player` request is in flight,
+        // Loads the kept player in the solver's process while the `player` request is in flight,
         // so the solve below doesn't wait for it (about 170 ms, see `solver`).
         self.solver.prime(&player_id);
         let answer = self.api.player(video_id, sts).await?;

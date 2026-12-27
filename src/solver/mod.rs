@@ -351,8 +351,9 @@ impl Worker {
         self.kept = None;
     }
 
+    /// The process, a new one when there is none or it has died (which it says itself).
     fn scripts(&mut self) -> Result<&mut Scripts, Error> {
-        if self.scripts.as_mut().is_some_and(|s| !s.ready()) {
+        if self.scripts.as_mut().is_some_and(|s| s.ready().is_err()) {
             self.reset();
         }
         if self.scripts.is_none() {
@@ -466,6 +467,13 @@ impl Worker {
         if self.kept.as_deref() == Some(player_id) {
             return Ok(true);
         }
+        if self.kept.is_some() {
+            // Another version is kept: a new process, so the old player's memory is given back as
+            // a whole, not left as holes the new one grows around (measured: the resident size
+            // crept up by 8 to 14 MB over the version switches of a day).
+            self.reset();
+            self.scripts()?;
+        }
         let Some(pre) =
             player_js::load_cached(&self.players_dir, player_id, player_js::PREPROCESSED_SUFFIX)
         else {
@@ -478,22 +486,18 @@ impl Worker {
 
     /// Runs a preprocessed player and keeps it for `answer`.
     fn keep(&mut self, player_id: &str, pre: &str) -> Result<(), Error> {
-        if self.kept.is_some() {
-            // Another version is kept: a new process, so the old player's memory is given back as
-            // a whole, not left as holes the new one grows around (measured: the resident size
-            // crept up by 8 to 14 MB over the version switches of a day).
-            self.reset();
-        }
         self.scripts()?.call(&Call::Load, pre)?;
         self.kept = Some(player_id.to_owned());
         crate::trace::mark("preprocessed player kept");
         Ok(())
     }
 
-    /// The kept player's answers.
+    /// The kept player's answers. Never from `scripts()`: a new process would have no player, and
+    /// fail as if the player were at fault.
     fn answer(&mut self, requests: &Requests) -> Result<Vec<Answers>, Error> {
-        let call = Call::Answer(requests.clone());
-        let (answers, _) = self.scripts()?.call(&call, "")?;
+        let scripts = self.scripts.as_mut().ok_or_else(solver_gone)?;
+        scripts.ready()?;
+        let (answers, _) = scripts.call(&Call::Answer(requests.clone()), "")?;
         crate::trace::mark("solver answered from the kept player");
         Ok(answers)
     }
