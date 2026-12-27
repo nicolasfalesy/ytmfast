@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use rquickjs::context::intrinsic;
-use rquickjs::{CatchResultExt, CaughtError, Context, Ctx, Function, Object, Runtime};
+use rquickjs::{CatchResultExt, CaughtError, Context, Ctx, Function, Object, Runtime, qjs};
 use tokio::sync::oneshot;
 
 use crate::error::Error;
@@ -655,10 +655,29 @@ impl Js {
             if !self.rt.is_job_pending() || self.cut.get() {
                 break;
             }
-            let _ = self.rt.execute_pending_job();
+            self.run_one_job();
         }
         self.deadline.set(None);
         !self.rt.is_job_pending()
+    }
+
+    /// Runs the first job in the queue. rquickjs 0.15 only offers `Ctx::drain_jobs`, which runs until
+    /// the queue is empty: a chain of jobs that catches the interrupt handler's cut would never
+    /// leave it, so the limits are checked between jobs, out here.
+    fn run_one_job(&self) {
+        self.ctx.with(|ctx| {
+            let mut job_ctx = std::ptr::null_mut();
+            // SAFETY: `with` holds the runtime's lock and keeps the context, and so its runtime,
+            // alive for the call; `job_ctx` is only written to.
+            let done = unsafe {
+                let rt = qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+                qjs::JS_ExecutePendingJob(rt, &mut job_ctx)
+            };
+            if done < 0 {
+                // The job failed: take its exception, or the next call would find it pending.
+                ctx.catch();
+            }
+        });
     }
 
     /// Frees the runtime, unless that could abort the process. QuickJS asserts, when a
@@ -891,6 +910,42 @@ mod tests {
         assert!(took >= Duration::from_secs(4), "cut too early: {took:?}");
         // The solver still works after a cut.
         assert_eq!(s.eval("String(1 + 1)").await.unwrap(), "2");
+    }
+
+    /// Jobs left in the queue run after the reply, and one that fails does not keep the rest from
+    /// running.
+    #[tokio::test]
+    async fn a_queued_job_that_fails_does_not_stop_the_rest() {
+        let (_tmp, s) = solver();
+        s.eval(
+            "globalThis.ran = 0; \
+             queueMicrotask(() => { ran++; throw new Error('boom'); }); \
+             queueMicrotask(() => { ran++; }); ''",
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.eval("String(ran)").await.unwrap(), "2");
+    }
+
+    /// Queued jobs cannot hold the solver for good: one that never returns is cut at the deadline,
+    /// and a chain that always queues another job is stopped, also one that catches the cut (a
+    /// thenable that never settles: QuickJS turns the cut into a rejection, and `.catch` goes on).
+    #[tokio::test]
+    async fn endless_jobs_do_not_hold_the_solver() {
+        for code in [
+            "queueMicrotask(() => { while (true) {} }); ''",
+            "(function again() { Promise.resolve().then(again); })(); ''",
+            "const t = { then(r) { r(t); } }; \
+             (function again() { Promise.resolve(t).catch(again); })(); ''",
+        ] {
+            let (_tmp, s) = solver();
+            s.eval(code).await.unwrap();
+            // Two deadlines at most: one after the call, one before that runtime is let go.
+            let next = tokio::time::timeout(Duration::from_secs(12), s.eval("String(1 + 1)"))
+                .await
+                .unwrap_or_else(|_| panic!("the solver is stuck after {code}"));
+            assert_eq!(next.unwrap(), "2");
+        }
     }
 
     #[tokio::test]
