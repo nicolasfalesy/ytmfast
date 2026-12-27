@@ -23,7 +23,7 @@ use ytmfast::error::Error;
 use ytmfast::innertube::{self, Account, Innertube, Renew, clients};
 use ytmfast::paths;
 use ytmfast::report::Reporter;
-use ytmfast::solver::{Solver, prep};
+use ytmfast::solver::{Solver, child, prep};
 use ytmfast::state;
 use ytmfast::streams::lazy::{self, LazySession};
 use ytmfast::streams::ytdlp::{self, YtDlpCommand};
@@ -68,8 +68,10 @@ enum Command {
         profile: Option<PathBuf>,
     },
     Play(PlayArgs),
-    /// The solver's own child (`prep::preprocess_in_child`): not in the usage text.
+    /// The solver's own children (`prep::preprocess_in_child`, `solver::child`): not in the usage
+    /// text.
     PrepPlayer,
+    SolvePlayer,
     Version,
     Help,
     /// Anything we don't understand: print usage and exit 2.
@@ -102,6 +104,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Command {
         ["import-session", rest @ ..] => parse_import(rest).unwrap_or(Command::Usage),
         ["play", rest @ ..] => parse_play(rest).map_or(Command::Usage, Command::Play),
         [prep::CHILD_COMMAND] => Command::PrepPlayer,
+        [child::CHILD_COMMAND] => Command::SolvePlayer,
         ["-V" | "--version"] => Command::Version,
         ["-h" | "--help"] => Command::Help,
         _ => Command::Usage,
@@ -554,10 +557,7 @@ fn backend() -> Result<Arc<LazySession>, String> {
             api.clone(),
             session,
             // This very program, even after an update has replaced its file.
-            Arc::new(Solver::with_prep_program(
-                cache.clone(),
-                "/proc/self/exe".into(),
-            )),
+            Arc::new(Solver::with_program(cache.clone(), "/proc/self/exe".into())),
             Arc::new(YtDlpCommand::new(runtime_dir.clone())),
             cache.clone(),
         ));
@@ -804,6 +804,7 @@ fn main() -> ExitCode {
         Command::ImportSession { source, profile } => import_session(source, profile),
         Command::Play(args) => play(args),
         Command::PrepPlayer => prep::child_main(),
+        Command::SolvePlayer => child::child_main(),
         Command::Version => {
             println!("ytmfast {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS

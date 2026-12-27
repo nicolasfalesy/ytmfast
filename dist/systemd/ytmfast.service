@@ -8,3 +8,6 @@ After=ytmfast.socket
 [Service]
 ExecStart=%h/.local/bin/ytmfast daemon
 Restart=no
+# Out of memory, the kernel may end only the process that runs YouTube's player script. The engine
+# starts another, so the music goes on.
+OOMPolicy=continue

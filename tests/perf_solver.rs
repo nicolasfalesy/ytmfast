@@ -21,13 +21,13 @@ use ytmfast::solver::{ChallengeKind, ChallengeSolver, Solver};
 const COLD_MS: f64 = 271.0;
 /// Warm start from the prepared copy on disk: 173 ms.
 const DISK_LOAD_MS: f64 = 208.0;
-/// The first solve on a loaded player (4.1 ms) and the later ones (2.0 ms).
-const FIRST_SOLVE_MS: f64 = 4.9;
+/// The first solve on a loaded player (1.7 ms since the scripts have a process of their own,
+/// 2026-12-27) and the later ones (2.0 ms).
+const FIRST_SOLVE_MS: f64 = 2.1;
 const LATER_SOLVE_MS: f64 = 2.4;
-/// The anonymous memory of a child process after nine version switches of the kept player:
-/// 33.4 MB with a fresh runtime per switch (42.5 MB without it), plus 20%. (The audit's first
-/// harness, a smaller process, saw 24.2 and 31.9 to 37.9 MB.)
-const SWITCHED_ANON_KIB: u64 = 40_100;
+/// The anonymous memory of a process with a solver, and of the solver's own, after nine version
+/// switches of the kept player: 31.6 MB with a new process per switch (2026-12-27), plus 20%.
+const SWITCHED_ANON_KIB: u64 = 37_900;
 
 fn players_given() -> (PathBuf, Vec<String>) {
     let given = std::env::var("YTMFAST_PERF_PLAYERS").expect("set YTMFAST_PERF_PLAYERS");
@@ -78,13 +78,23 @@ async fn solve(s: &Solver, id: &str, code: Option<String>, n: &str) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
 
+/// The anonymous memory of this process and of the solver's own (`solver::child`), its only child
+/// by then.
 fn anon_kib() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
+    let of = |status: &str, field: &str| -> Option<u64> {
+        let value = status.lines().find_map(|l| l.strip_prefix(field))?;
+        value.split_whitespace().next()?.parse().ok()
+    };
+    let own = std::fs::read_to_string("/proc/self/status").unwrap();
+    let children: Vec<u64> = std::fs::read_dir("/proc")
         .unwrap()
-        .lines()
-        .find_map(|l| l.strip_prefix("RssAnon:"))
-        .and_then(|v| v.split_whitespace().next()?.parse().ok())
-        .unwrap()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path().join("status")).ok())
+        .filter(|status| of(status, "PPid:") == Some(std::process::id().into()))
+        .filter_map(|status| of(&status, "RssAnon:"))
+        .collect();
+    assert_eq!(children.len(), 1, "one solver process");
+    of(&own, "RssAnon:").unwrap() + children[0]
 }
 
 /// The memory half of the test, run by the test above in a child process (does nothing when
@@ -97,7 +107,10 @@ async fn memory_phase_in_a_child() {
     }
     let (from, ids) = players_given();
     let tmp = copy_into(&from, &ids, true);
-    let s = Solver::new(tmp.path().to_path_buf());
+    let s = Solver::with_program(
+        tmp.path().to_path_buf(),
+        env!("CARGO_BIN_EXE_ytmfast").into(),
+    );
     for i in 0..9 {
         let id = &ids[i % ids.len()];
         solve(&s, id, None, "abcDEFghiJKLmnop").await;
@@ -120,7 +133,7 @@ async fn the_solver_stays_within_its_speed_and_memory_limits() {
         let tmp = copy_into(&from, std::slice::from_ref(id), false);
         let code =
             std::fs::read_to_string(tmp.path().join(format!("players/{id}.base.js"))).unwrap();
-        let s = Solver::with_prep_program(
+        let s = Solver::with_program(
             tmp.path().to_path_buf(),
             env!("CARGO_BIN_EXE_ytmfast").into(),
         );
@@ -136,7 +149,10 @@ async fn the_solver_stays_within_its_speed_and_memory_limits() {
     let mut first = Vec::new();
     let mut later = Vec::new();
     for _ in 0..5 {
-        let s = Solver::new(tmp.path().to_path_buf());
+        let s = Solver::with_program(
+            tmp.path().to_path_buf(),
+            env!("CARGO_BIN_EXE_ytmfast").into(),
+        );
         disk.push(solve(&s, id, None, "abcDEFghiJKLmnop").await);
         first.push(solve(&s, id, None, "abcDEFghiJKLmnq0").await);
         for i in 0..10 {
