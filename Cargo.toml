@@ -47,7 +47,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "h
 pipewire = { version = "0.10", features = ["v0_3_50"] }
 # The challenge solver: yt-dlp's ejs scripts run in an embedded QuickJS (quickjs-ng). Default
 # features only: no loader, no std/os modules, so the scripts get no file, network or OS access.
-rquickjs = "0.14"
+rquickjs = "0.15"
 # The lock-free ring between the audio thread and PipeWire's real-time callback.
 rtrb = "0.4"
 # Reads the Chromium Cookies database. bundled: no system libsqlite needed at build time. serialize: the

@@ -650,12 +650,14 @@ impl Js {
     fn drain_jobs(&self) -> bool {
         self.cut.set(false);
         self.deadline.set(Some(Instant::now() + CALL_DEADLINE));
-        // Bounded: a job that queues another job forever stops at the deadline or here.
+        // One drain ends at the first job that fails, so it is called again for the rest. Bounded:
+        // jobs that queue another job forever stop at the deadline, which fails the running one,
+        // or here when each of them fails.
         for _ in 0..10_000 {
             if !self.rt.is_job_pending() || self.cut.get() {
                 break;
             }
-            let _ = self.rt.execute_pending_job();
+            let _ = self.ctx.with(|ctx| ctx.drain_jobs());
         }
         self.deadline.set(None);
         !self.rt.is_job_pending()
@@ -891,6 +893,31 @@ mod tests {
         assert!(took >= Duration::from_secs(4), "cut too early: {took:?}");
         // The solver still works after a cut.
         assert_eq!(s.eval("String(1 + 1)").await.unwrap(), "2");
+    }
+
+    /// Jobs left in the queue are drained after the reply: the ones that fail do not keep the rest
+    /// from running, and a job that queues another one forever is cut at the deadline instead of
+    /// holding the solver for good.
+    #[tokio::test]
+    async fn queued_jobs_are_drained_and_an_endless_one_is_cut() {
+        let (_tmp, s) = solver();
+        s.eval(
+            "globalThis.ran = 0; \
+             Promise.resolve().then(() => { ran++; import('/none'); throw new Error('boom'); }); \
+             Promise.resolve().then(() => { ran++; }); ''",
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.eval("String(ran)").await.unwrap(), "2");
+
+        let start = Instant::now();
+        s.eval("(function again() { Promise.resolve().then(again); })(); ''")
+            .await
+            .unwrap();
+        assert_eq!(s.eval("String(1 + 1)").await.unwrap(), "2");
+        let took = start.elapsed();
+        // Two deadlines: one after the call, one before that runtime is let go.
+        assert!(took < Duration::from_secs(12), "took {took:?}");
     }
 
     #[tokio::test]
