@@ -50,6 +50,16 @@ async fn n(solver: &Solver, program: &Path, player: &str) -> Result<String, Erro
     }
 }
 
+/// The process itself, with no solver around it.
+fn solve_player() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ytmfast"));
+    command
+        .arg("solve-player")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    command
+}
+
 fn signal(pid: i32, signal: i32) {
     // SAFETY: signals this test's own child.
     unsafe { libc::kill(pid, signal) };
@@ -208,6 +218,7 @@ async fn the_process_is_kept_replaced_when_it_dies_and_gone_with_the_solver() {
     // Rust's runtime lets one that was sent, not caused, pass.)
     for (how, message) in [
         (libc::SIGABRT, "stream failed: the challenge solver crashed"),
+        (libc::SIGSYS, "stream failed: the challenge solver crashed"),
         (
             libc::SIGKILL,
             "internal error: the challenge solver stopped",
@@ -227,6 +238,120 @@ async fn the_process_is_kept_replaced_when_it_dies_and_gone_with_the_solver() {
         assert!(start.elapsed() < Duration::from_secs(5), "left behind");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// The filter itself is tested where it is (`solver::lockdown`). This is that the process puts it
+/// on, both threads of it, before it is sent anything.
+#[test]
+fn the_process_is_locked_down_before_its_first_script() {
+    /// How many filters the thread of this `/proc` folder is behind. A container has some already.
+    fn filters(thread: &Path) -> Option<u32> {
+        let status = std::fs::read_to_string(thread.join("status")).ok()?;
+        let count = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Seccomp_filters:"));
+        count.unwrap().trim().parse().ok()
+    }
+    let mut child = solve_player().spawn().unwrap();
+    let own = filters(Path::new("/proc/self")).unwrap();
+    let threads = format!("/proc/{}/task", child.id());
+    let start = Instant::now();
+    loop {
+        let on: Vec<_> = std::fs::read_dir(&threads)
+            .unwrap()
+            .map(|t| filters(&t.unwrap().path()))
+            .collect();
+        if on == [Some(own + 1); 2] {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{own}: {on:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+}
+
+/// What a script that got out of QuickJS could read in the process's own memory and send out: no
+/// more of the engine's settings than the time zone.
+#[tokio::test]
+async fn the_process_gets_none_of_the_engines_settings() {
+    let (dir, _, _) = solver_with("");
+    let program = dir.path().join("env");
+    // Not written here: another test's process, started while it is open, makes running it fail.
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/write-env.sh");
+    std::os::unix::fs::symlink(script, &program).unwrap();
+    let solver = Solver::with_program(dir.path().to_path_buf(), program.clone());
+    n(&solver, &program, GOOD).await.unwrap_err();
+    let got = std::fs::read_to_string(program.with_extension("txt")).unwrap();
+    let names: Vec<&str> = got.lines().filter_map(|l| l.split('=').next()).collect();
+    assert!(names.contains(&"TZ"), "{got}");
+    // The shell makes these itself.
+    let shell = ["PWD", "SHLVL", "_"];
+    assert!(
+        names.iter().all(|n| *n == "TZ" || shell.contains(n)),
+        "{got}"
+    );
+}
+
+/// Without the filter it runs no script at all: the song goes to yt-dlp.
+#[test]
+fn a_process_that_cant_be_locked_down_runs_no_script() {
+    use seccompiler::{SeccompAction, SeccompFilter};
+    let no_filters: seccompiler::BpfProgram = SeccompFilter::new(
+        [(libc::SYS_seccomp, Vec::new())].into(),
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::EPERM as u32),
+        std::env::consts::ARCH.try_into().unwrap(),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap();
+    let mut command = solve_player();
+    // SAFETY: two system calls between fork and exec, on a program made before.
+    unsafe {
+        command.pre_exec(move || {
+            seccompiler::apply_filter(&no_filters).map_err(|_| std::io::ErrorKind::Other.into())
+        })
+    };
+    let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
+    // It may be gone before it is asked.
+    let _ = child.stdin.take().unwrap().write_all(b"[\"Load\",0]\n");
+    let out = child.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(out.stdout.is_empty(), "it answered");
+    assert!(said.contains("could not be locked down"), "{said}");
+}
+
+/// A script's dates are in the user's time zone, as in the runtimes yt-dlp uses. The zone is a
+/// file, which the process has to read before the filter goes on.
+#[test]
+fn a_script_has_the_local_time_zone() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    // A zone file with no changes, one zone, 5 hours behind, called "XYZ".
+    let mut zone = b"TZif".to_vec();
+    zone.extend([0; 16]);
+    for count in [0, 0, 0, 0, 1, 4_i32] {
+        zone.extend(count.to_be_bytes());
+    }
+    zone.extend((-5 * 3600_i32).to_be_bytes());
+    zone.extend(b"\0\0XYZ\0");
+    let file = dir.path().join("zone");
+    std::fs::write(&file, zone).unwrap();
+
+    let mut child = solve_player()
+        .env("TZ", format!(":{}", file.display()))
+        .spawn()
+        .unwrap();
+    let player = "_result.n = c => String(new Date(0).getTimezoneOffset());";
+    let mut calls = child.stdin.take().unwrap();
+    write!(calls, "[\"Load\",{}]\n{player}", player.len()).unwrap();
+    writeln!(calls, r#"[{{"Answer":[["N",["abc"]]]}},0]"#).unwrap();
+    // It answers both and ends.
+    drop(calls);
+    let out = child.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains(r#"{"abc":"300"}"#), "{said}");
 }
 
 /// Ours, not the player's: nothing is remembered against it.
@@ -275,8 +400,7 @@ async fn a_whole_player_goes_through_the_process() {
 /// ignored.
 #[test]
 fn the_limit_holds_however_the_engine_was_started() {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ytmfast"));
-    command.arg("solve-player").stdin(Stdio::piped());
+    let mut command = solve_player();
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         command.pre_exec(|| {
@@ -309,12 +433,7 @@ fn the_limit_holds_however_the_engine_was_started() {
 /// When the engine ends without a goodbye, the pipe closes and the process goes too.
 #[test]
 fn the_process_ends_when_its_pipe_closes() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ytmfast"))
-        .arg("solve-player")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = solve_player().spawn().unwrap();
     std::thread::sleep(Duration::from_millis(300));
     assert!(child.try_wait().unwrap().is_none(), "it did not wait");
     drop(child.stdin.take());

@@ -26,7 +26,8 @@
 //! (see `Js::new`) and no module loader, and quickjs-libc's `std`/`os` modules are never added,
 //! so the scripts have no file, network or OS access. Each call gets 5 s and the runtime 64 MiB,
 //! except the one call per player version that preprocesses the whole player (`Call::Player`). A
-//! script that takes longer ends its process, not the engine.
+//! script that takes longer ends its process, not the engine. And the kernel refuses that process
+//! every file, socket and program (`lockdown`), should a script ever get out of QuickJS.
 //!
 //! Threading: a solve is a few hundred ms that must not stall the tokio runtime, and the process
 //! takes one call at a time. So one thread talks to it for the `Solver`'s lifetime. Callers send
@@ -35,6 +36,7 @@
 
 pub mod child;
 mod js;
+mod lockdown;
 pub mod player_js;
 pub mod prep;
 
@@ -149,8 +151,8 @@ enum Job {
 
 impl Solver {
     /// A solver that caches preprocessed players in `{cache_dir}/players/` and runs everything in
-    /// this process, with no time limit. A hostile player can end or hold it: for tests. The
-    /// daemon uses `with_program`.
+    /// this process, with no time limit and no filter. A hostile player can end or hold it: for
+    /// tests. The daemon uses `with_program`.
     pub fn new(cache_dir: PathBuf) -> Solver {
         Self::with_scripts(cache_dir, LIB_JS, CORE_JS)
     }
