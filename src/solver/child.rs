@@ -4,11 +4,11 @@
 //! can stop every script. QuickJS asks an interrupt handler whether to go on, but its Promise code
 //! catches the resulting error, and some of its loops never ask (`[].reverse.call({length: 2 **
 //! 53 - 1})`). With a full heap it can abort (2026-12-27, tried). So the time limit is a kernel
-//! timer in a process that holds nothing else: when it runs out the process ends, whatever it was
-//! doing, and `Scripts::call` says so. A crash in QuickJS ends there too, and not the music.
+//! timer in a process that holds nothing else: when it runs out the process ends, whatever the
+//! script was doing, and `Scripts::call` says so. A crash in QuickJS ends there too, and not the music.
 //!
-//! The process is kept between songs, with the player loaded, and waits in `read`. It opens no
-//! file: the scripts to run come through its stdin. The kernel holds it to that (`lockdown`).
+//! The process is kept between songs, with the player loaded, and waits in `read`. The scripts to
+//! run come through its stdin, and the kernel lets it open no file (`lockdown`).
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -122,8 +122,15 @@ pub(super) struct Scripts {
 impl Scripts {
     /// Starts `program`, which is this same binary. The scripts load while the caller goes on.
     pub(super) fn in_process(program: &Path) -> io::Result<Scripts> {
+        // The one setting it has a use for: the time zone of a script's dates. Named even when it is
+        // the default, or glibc could look for its file again, which `lockdown` refuses.
+        let zone = std::env::var_os("TZ").unwrap_or_else(|| ":/etc/localtime".into());
         let mut process = Command::new(program)
             .arg(CHILD_COMMAND)
+            // A script that got out of QuickJS could read the rest (the user's name, their folders)
+            // and send it out as an answer, which goes into a link to YouTube.
+            .env_clear()
+            .env("TZ", zone)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -140,7 +147,7 @@ impl Scripts {
         })
     }
 
-    /// The same on a thread of this process, with no time limit.
+    /// The same on a thread of this process, with no time limit and no filter.
     pub(super) fn on_thread(lib: &'static str, core: &'static str) -> io::Result<Scripts> {
         let (calls, to) = io::pipe()?;
         let (from, replies) = io::pipe()?;
@@ -201,6 +208,7 @@ impl Scripts {
                 "the challenge solver took over {} s",
                 limit.as_secs()
             )),
+            // SIGSYS: the filter's, for 32-bit code (`lockdown`).
             Some(
                 libc::SIGABRT
                 | libc::SIGSEGV

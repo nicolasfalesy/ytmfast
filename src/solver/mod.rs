@@ -151,8 +151,8 @@ enum Job {
 
 impl Solver {
     /// A solver that caches preprocessed players in `{cache_dir}/players/` and runs everything in
-    /// this process, with no time limit. A hostile player can end or hold it: for tests. The
-    /// daemon uses `with_program`.
+    /// this process, with no time limit and no filter. A hostile player can end or hold it: for
+    /// tests. The daemon uses `with_program`.
     pub fn new(cache_dir: PathBuf) -> Solver {
         Self::with_scripts(cache_dir, LIB_JS, CORE_JS)
     }
