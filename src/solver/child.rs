@@ -8,7 +8,7 @@
 //! doing, and `Scripts::call` says so. A crash in QuickJS ends there too, and not the music.
 //!
 //! The process is kept between songs, with the player loaded, and waits in `read`. It opens no
-//! file: the scripts to run come through its stdin.
+//! file: the scripts to run come through its stdin. The kernel holds it to that (`lockdown`).
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -21,6 +21,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::js::{Js, THREAD_STACK};
+use super::lockdown::lock_down;
 use super::{Answers, CORE_JS, LIB_JS, Requests, js_failed, player_js};
 use crate::error::Error;
 
@@ -200,9 +201,14 @@ impl Scripts {
                 "the challenge solver took over {} s",
                 limit.as_secs()
             )),
-            Some(libc::SIGABRT | libc::SIGSEGV | libc::SIGBUS | libc::SIGILL | libc::SIGFPE) => {
-                Error::StreamFailed("the challenge solver crashed".into())
-            }
+            Some(
+                libc::SIGABRT
+                | libc::SIGSEGV
+                | libc::SIGBUS
+                | libc::SIGILL
+                | libc::SIGFPE
+                | libc::SIGSYS,
+            ) => Error::StreamFailed("the challenge solver crashed".into()),
             _ => Error::Internal("the challenge solver stopped".into()),
         }
     }
@@ -241,6 +247,10 @@ pub fn child_main() -> ExitCode {
     let served = std::thread::Builder::new()
         .stack_size(THREAD_STACK)
         .spawn(|| {
+            if let Err(e) = lock_down() {
+                eprintln!("ytmfast: the solver's process could not be locked down: {e}");
+                return false;
+            }
             serve(
                 LIB_JS,
                 CORE_JS,
@@ -255,7 +265,8 @@ pub fn child_main() -> ExitCode {
         .map(|t| t.join());
     match served {
         Ok(Ok(true)) => ExitCode::SUCCESS,
-        // No thread, scripts that don't load, or a panic (which has printed its own message).
+        // No thread, no filter, scripts that don't load, or a panic (which has printed its own
+        // message).
         _ => ExitCode::FAILURE,
     }
 }
