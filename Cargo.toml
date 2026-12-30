@@ -75,7 +75,7 @@ symphonia = { version = "0.6", default-features = false, features = ["mkv", "iso
 thiserror = "2"
 # MPRIS, on zbus directly (already in the tree through oo7): the connection can be pointed at
 # a private test bus by address, with no process-wide DBUS_SESSION_BUS_ADDRESS change.
-zbus = { version = "6.2", default-features = false, features = ["tokio"] }
+zbus = { version = "6.10", default-features = false, features = ["tokio"] }
 # sync: the async lock that keeps session saves in order (innertube), and the solver thread's
 # reply channel. process + time: the yt-dlp fallback, killed after 30 s. net + io-util: the
 # control socket. signal: a clean stop on SIGTERM/SIGINT.
