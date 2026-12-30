@@ -5,7 +5,7 @@
 //! means something in the state it was measured in, so a test that checks one first asks
 //! `speed_limits_apply`, and skips with a printed line when the machine is not in that state
 //! (battery or the balanced profile, a restricted CPU set, a niced process such as a
-//! `nic-build`, a busy machine). Counts that do not depend on the machine (allocations, bytes
+//! `nic-build`, a busy machine), or was not built the way the program ships. Counts that do not depend on the machine (allocations, bytes
 //! written, CPU ticks of an idle process) are checked everywhere.
 
 // Each test binary uses its own part of this.
@@ -31,6 +31,13 @@ pub fn speed_limits_apply(test: &str) -> bool {
 fn why_not() -> Option<String> {
     if cfg!(debug_assertions) {
         return Some("a debug build (the limits are for release builds)".into());
+    }
+    // The limits were measured on the build that ships (fat LTO). The hook and CI run all tests on a
+    // quicker build without it, which is bigger and slower: on 2026-12-30 an idle engine took 9.0 to
+    // 9.9 MB PSS there and 6.7 here, AAC 0.56 to 0.58 ms and 0.45. hooks/pre-push runs these tests
+    // once more on the real build.
+    if option_env!("CARGO_PROFILE_RELEASE_LTO") == Some("off") {
+        return Some("built without LTO, not the way it ships".into());
     }
     let profile = Command::new("powerprofilesctl").arg("get").output();
     match profile {
